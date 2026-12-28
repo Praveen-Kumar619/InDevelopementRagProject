@@ -34,3 +34,10 @@
     to avoid `runpy` warnings when executing `python -m app.embeddings.embedder`.
 12. **Prefer `get_embedding_dimension()`** (with fallback to `get_sentence_embedding_dimension()`)
     to align with `sentence-transformers==6.3.0` and avoid `FutureWarning`.
+13. **Decoupled NumPy cosine similarity search:** Similarity math (`cosine_similarities`,
+    `search_by_vector`) is kept separate from `LocalEmbedder`, so it works identically with future
+    embedding models or database comparison benchmarks (pgvector vs. NumPy). Ties break
+    deterministically by `(-score, chunk_id)`. Zero vectors return `0.0` instead of `NaN`.
+14. **Offline cache mode (`HF_HUB_OFFLINE=1`):** Verified that after the initial download of
+    `all-MiniLM-L6-v2`, running with `HF_HUB_OFFLINE=1` avoids outbound Hub metadata checks and
+    confirms fully local inference.

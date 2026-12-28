@@ -52,3 +52,20 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   simplifies to a fast dot product (we will implement and inspect this in Milestone 5).
 - **Silent truncation risk:** If a chunk has more tokens than `max_seq_length` (256 for
   `all-MiniLM-L6-v2`), the tokenizer drops the tail of the text unless we detect it.
+
+## Vector Similarity Search (Milestone 5)
+- **Dot product:** $a \cdot b = \sum_i a_i b_i$. Measures alignment weighted by vector length.
+- **Vector magnitude (L2 norm):** $\|a\| = \sqrt{\sum_i a_i^2}$. Measures a vector's length.
+- **Cosine similarity:** $\cos(\theta) = \frac{a \cdot b}{\|a\|\,\|b\|}$. Measures only the
+  angle between vectors (`1.0` identical direction, `0.0` orthogonal, `-1.0` opposite).
+  When vectors are L2-normalized ($\|a\| = \|b\| = 1$), cosine similarity equals the dot product.
+- **Euclidean distance:** $\|a - b\| = \sqrt{\sum_i (a_i - b_i)^2}$. Measures straight-line
+  distance; for unit vectors, $\|a - b\|^2 = 2 - 2\cos(\theta)$, so ranking matches cosine.
+- **Top-K retrieval:** Returns the $K$ highest-scoring chunks while preserving metadata for citations.
+- **Why similarity != correctness:** In our real sample corpus:
+  - *"How many vacation days do employees receive?"* scored `hr_leave_policy.pdf` p2 (sick leave:
+    `0.5513`) slightly higher than p1 (annual leave: `0.5301`).
+  - *"What is the company's maternity leave policy?"* (missing info) still scored `0.4234` on p1,
+    close to the correct critical-incident top-1 score (`0.4988`).
+  High similarity only means *topically near*—groundedness requires reranking, evidence checks,
+  and explicit abstention.

@@ -17,8 +17,17 @@
     - Initial load + download time: `58.805s`; encoding time: `0.343s`
   - Test results: 33 unit tests passed (`pytest -m "not integration"`) + 1 real model integration test passed offline inside the sandbox (`pytest -m integration`).
 
+- **Milestone 5 — Manual NumPy vector similarity search:**
+  - Implemented `backend/app/retrieval/vector_search.py` with vectorized `cosine_similarities()`, `search_by_vector()`, `search_chunks()`, `evaluate_retrieval()`, and `format_result()`, decoupled from the embedding model.
+  - Handles empty collections, invalid `top_k`, dimension mismatches, non-finite values, zero vectors (returning `0.0`), duplicates, and deterministic tie-breaking by `(-score, chunk_id)`.
+  - Verified with 8 unit tests + 1 offline real-model integration test (`backend/tests/test_vector_search.py`).
+  - Preliminary evaluation on 6 answerable demo queries (tiny synthetic corpus of 3 PDFs / 6 chunks, `all-MiniLM-L6-v2`):
+    - `Recall@1`: `0.8333` (5/6 — *"How many vacation days do employees receive?"* ranked sick leave p2 `0.5513` slightly ahead of annual leave p1 `0.5301`)
+    - `Recall@3`: `1.0000` (6/6)
+    - `MRR`: `0.9167`
+  - Out-of-scope probe (*"What is the company's maternity leave policy?"*): returned `hr_leave_policy.pdf` p1 at `0.4234`, only `0.0754` below the correct critical-incident top-1 score (`0.4988`), demonstrating why raw similarity thresholds are fragile.
+
 ## Planned (not yet implemented)
-- Milestone 5: Manual NumPy vector similarity search (cosine similarity, Top-K ranking, evaluation baseline).
 - Milestone 6: PostgreSQL + pgvector persistent storage.
 - Milestone 7: Basic local RAG generation with Ollama and citations.
 - Phase 2+: Advanced ingestion, BM25/hybrid/RRF/reranking, LangChain, LangGraph, RBAC/multi-tenancy, RAGAS, FastAPI, React UI, Docker/CI.
