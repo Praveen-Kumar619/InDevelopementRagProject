@@ -27,6 +27,17 @@
     - `MRR`: `0.9167`
   - Out-of-scope probe (*"What is the company's maternity leave policy?"*): returned `hr_leave_policy.pdf` p1 at `0.4234`, only `0.0754` below the correct critical-incident top-1 score (`0.4988`), demonstrating why raw similarity thresholds are fragile.
 
+- **Milestone 5.1 — Embedding & vector retrieval reliability fixes:**
+  - **Model compatibility & metadata:** Added `model_revision`, `embedding_dimension`, and `normalized` metadata to `EmbeddedChunk` and `VectorIndex`. `search_index()` / `search_chunks()` raise `EmbeddingCompatibilityError` on mismatched model names, revisions, or dimensions (even when two models share the same dimension).
+  - **Aligned immutable `VectorIndex`:** Matrix copy is marked read-only (`writeable=False`) and paired in lockstep with `chunks` and `chunk_ids`. Removed unsafe detached-matrix override from public search functions.
+  - **Stronger embedding validation:** `embed_batch()` now enforces strict 2D output shape, exact row count, configured embedding dimension, finite values, and unit L2 norm (`atol=1e-3`) when normalization is enabled.
+  - **Consistent token-limit enforcement:** Both document chunks and user queries count tokens (`add_special_tokens=True, truncation=False`) before encoding and raise `TokenLimitExceededError` with actionable guidance when exceeding `max_seq_length` (no silent truncation).
+  - **Zero-vector handling:** `build_vector_index()` rejects zero-norm document vectors; `search_index()` rejects zero-norm query vectors. `cosine_similarities()` stays mathematically safe (`0.0`, no `NaN`).
+  - **Metric naming & determinism:** Renamed truncated reciprocal rank from `MRR` to `MRR@{max_k}` (`MRR@3`), added `compute_ranking_metrics()` for deterministic unit testing, validated `ks`, and documented the single-relevant-page-per-query assumption for `Recall@K`.
+  - **CLI & offline mode:** Added `--query`, `--interactive` (reuses loaded model and `VectorIndex`), and `--offline` (`local_files_only=True`). Replaced network-dependent negative unit test with a fast deterministic mocked failure test.
+  - **Test results:** Baseline before edits `43 passed in 33.27s`. After edits: `49 passed in 1.19s` (unit tests, 0 failures) + `2 passed in 26.38s` (offline integration tests, 0 warnings).
+  - **Readiness for Milestone 6:** Embedding metadata, compatibility validation, strict shape/norm checks, and non-zero/non-truncated enforcement are now in place before introducing PostgreSQL/pgvector.
+
 ## Planned (not yet implemented)
 - Milestone 6: PostgreSQL + pgvector persistent storage.
 - Milestone 7: Basic local RAG generation with Ollama and citations.

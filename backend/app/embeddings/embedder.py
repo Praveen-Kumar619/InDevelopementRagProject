@@ -1,8 +1,9 @@
 """Generate dense vector embeddings locally using Sentence Transformers."""
 
 import argparse
+import os
+import re
 import time
-import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,15 +17,21 @@ from app.ingestion.text_cleaner import clean_pages
 
 DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_BATCH_SIZE = 32
+UNIT_NORM_TOLERANCE = 1e-3
+_HF_SNAPSHOT_HASH_RE = re.compile(r"[/\\]snapshots[/\\]([0-9a-f]{40})(?:[/\\]|$)")
 
 
 class EmbeddingError(Exception):
-    """Raised when the embedding model fails to load or generate vectors."""
+    """Raised when the embedding model fails to load or produces invalid vectors."""
+
+
+class TokenLimitExceededError(ValueError):
+    """Raised when a query or document chunk exceeds the model's token limit."""
 
 
 @dataclass(frozen=True)
 class EmbeddedChunk:
-    """A document chunk paired with its dense vector and identity metadata."""
+    """A document chunk paired with its dense vector, identity, and model metadata."""
 
     chunk_id: str
     document_id: str
@@ -35,6 +42,9 @@ class EmbeddedChunk:
     text: str
     embedding: np.ndarray
     model_name: str
+    model_revision: str | None = None
+    embedding_dimension: int = 0
+    normalized: bool = True
     token_count: int | None = None
     truncated: bool = False
 
@@ -43,11 +53,33 @@ def build_embedding_matrix(embedded_chunks: Sequence[EmbeddedChunk]) -> np.ndarr
     """Stack embedded chunk vectors into a 2D float32 matrix of shape (N, D)."""
     if not embedded_chunks:
         raise ValueError("Cannot build an embedding matrix from an empty list.")
-    vectors = [chunk.embedding for chunk in embedded_chunks]
-    dims = {vec.shape for vec in vectors}
+    vectors: list[np.ndarray] = []
+    for chunk in embedded_chunks:
+        vec = np.asarray(chunk.embedding, dtype=np.float32)
+        if vec.ndim != 1:
+            raise ValueError(
+                f"Embedding for chunk '{chunk.chunk_id}' must be 1D, got shape {vec.shape}."
+            )
+        vectors.append(vec)
+    dims = {vec.shape[0] for vec in vectors}
     if len(dims) != 1:
-        raise ValueError(f"Inconsistent embedding shapes found: {dims}")
+        raise ValueError(f"Inconsistent embedding dimensions found: {dims}")
     return np.vstack(vectors).astype(np.float32, copy=False)
+
+
+def _detect_model_revision(model: Any) -> str | None:
+    """Best-effort extraction of a cached Hugging Face snapshot revision hash."""
+    tokenizer = getattr(model, "tokenizer", None)
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if isinstance(name_or_path, str):
+        match = _HF_SNAPSHOT_HASH_RE.search(name_or_path)
+        if match:
+            return match.group(1)
+    card_data = getattr(model, "model_card_data", None)
+    revision = getattr(card_data, "revision", None)
+    if isinstance(revision, str) and revision.strip():
+        return revision.strip()
+    return None
 
 
 class LocalEmbedder:
@@ -63,6 +95,8 @@ class LocalEmbedder:
         batch_size: int = DEFAULT_BATCH_SIZE,
         normalize_embeddings: bool = True,
         device: str = "cpu",
+        offline_mode: bool | None = None,
+        model_revision: str | None = None,
         model: Any | None = None,
     ) -> None:
         if not model_name or not model_name.strip():
@@ -74,6 +108,14 @@ class LocalEmbedder:
         self.batch_size = batch_size
         self.normalize_embeddings = normalize_embeddings
         self.device = device
+        self.offline_mode = (
+            os.environ.get("HF_HUB_OFFLINE", "").strip() == "1"
+            if offline_mode is None
+            else offline_mode
+        )
+        self._explicit_revision = (
+            model_revision.strip() if model_revision and model_revision.strip() else None
+        )
         self._model = model
 
     def load(self) -> Any:
@@ -83,8 +125,17 @@ class LocalEmbedder:
         try:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.model_name, device=self.device)
+            load_kwargs: dict[str, Any] = {"device": self.device}
+            if self.offline_mode:
+                load_kwargs["local_files_only"] = True
+            self._model = SentenceTransformer(self.model_name, **load_kwargs)
         except Exception as error:
+            if self.offline_mode:
+                raise EmbeddingError(
+                    f"Failed to load local embedding model '{self.model_name}' in offline mode. "
+                    f"Ensure it is already downloaded in the local Hugging Face cache "
+                    f"(run once without --offline / HF_HUB_OFFLINE=1). Cause: {error}"
+                ) from error
             raise EmbeddingError(
                 f"Failed to load embedding model '{self.model_name}': {error}"
             ) from error
@@ -98,11 +149,18 @@ class LocalEmbedder:
             model, "get_sentence_embedding_dimension", None
         )
         dim = getter() if getter is not None else None
-        if dim is None:
+        if dim is None or int(dim) < 1:
             raise EmbeddingError(
-                f"Model '{self.model_name}' did not report an embedding dimension."
+                f"Model '{self.model_name}' did not report a valid embedding dimension."
             )
         return int(dim)
+
+    @property
+    def model_revision(self) -> str | None:
+        """Return the model revision/snapshot hash if known."""
+        if self._explicit_revision is not None:
+            return self._explicit_revision
+        return _detect_model_revision(self.load())
 
     @property
     def max_seq_length(self) -> int | None:
@@ -112,7 +170,7 @@ class LocalEmbedder:
         return int(value) if value is not None else None
 
     def count_tokens(self, text: str) -> int | None:
-        """Count tokenizer tokens without truncation, if a tokenizer is available."""
+        """Count tokenizer tokens including special tokens, without truncation."""
         model = self.load()
         tokenizer = getattr(model, "tokenizer", None)
         if tokenizer is None:
@@ -128,12 +186,75 @@ class LocalEmbedder:
             cleaned.append(item)
         return cleaned
 
+    def _check_token_limits(
+        self, texts: Sequence[str], *, kind: str, labels: Sequence[str] | None = None
+    ) -> list[int | None]:
+        """Count tokens and reject any input exceeding `max_seq_length`."""
+        max_tokens = self.max_seq_length
+        token_counts: list[int | None] = []
+        for idx, text in enumerate(texts):
+            count = self.count_tokens(text)
+            token_counts.append(count)
+            if max_tokens is not None and count is not None and count > max_tokens:
+                label = (
+                    labels[idx]
+                    if labels is not None
+                    else f"{kind} at index {idx}"
+                )
+                hint = (
+                    "Shorten or refine your query."
+                    if kind == "query"
+                    else "Reduce --size or split the chunk into smaller token-bounded pieces before embedding."
+                )
+                raise TokenLimitExceededError(
+                    f"{label} has {count} tokens (including special tokens), exceeding "
+                    f"max_seq_length ({max_tokens}) for '{self.model_name}'. {hint}"
+                )
+        return token_counts
+
+    def _validate_output_matrix(self, raw: Any, expected_rows: int) -> np.ndarray:
+        """Validate batch embedding shape, dtype, finiteness, and unit norms."""
+        try:
+            matrix = np.asarray(raw, dtype=np.float32)
+        except Exception as error:
+            raise EmbeddingError(
+                f"Model '{self.model_name}' returned a non-numeric embedding output: {error}"
+            ) from error
+
+        if matrix.ndim != 2:
+            raise EmbeddingError(
+                f"Expected 2D batch embedding output from '{self.model_name}', "
+                f"got {matrix.ndim}D array with shape {matrix.shape}."
+            )
+        if matrix.shape[0] != expected_rows:
+            raise EmbeddingError(
+                f"Expected {expected_rows} embeddings, got {matrix.shape[0]}."
+            )
+        expected_dim = self.embedding_dimension
+        if matrix.shape[1] != expected_dim:
+            raise EmbeddingError(
+                f"Expected embedding dimension {expected_dim} for '{self.model_name}', "
+                f"got {matrix.shape[1]}."
+            )
+        if not np.all(np.isfinite(matrix)):
+            raise EmbeddingError("Generated embeddings contain NaN or infinite values.")
+
+        if self.normalize_embeddings:
+            norms = np.linalg.norm(matrix, axis=1)
+            if not np.allclose(norms, 1.0, atol=UNIT_NORM_TOLERANCE):
+                raise EmbeddingError(
+                    f"Normalized embeddings must have unit L2 norm (tol={UNIT_NORM_TOLERANCE}); "
+                    f"got min={float(norms.min()):.6f}, max={float(norms.max()):.6f}."
+                )
+        return matrix
+
     def embed_batch(self, texts: Sequence[str]) -> np.ndarray:
-        """Embed a batch of texts into a 2D float32 array of shape (N, D)."""
+        """Embed a batch of texts into a validated 2D float32 array of shape (N, D)."""
         if len(texts) == 0:
             return np.empty((0, self.embedding_dimension), dtype=np.float32)
 
         valid_texts = self._validate_texts(texts)
+        self._check_token_limits(valid_texts, kind="text")
         model = self.load()
 
         try:
@@ -149,74 +270,59 @@ class LocalEmbedder:
                 f"Failed to generate embeddings with '{self.model_name}': {error}"
             ) from error
 
-        matrix = np.asarray(raw, dtype=np.float32)
-        if matrix.ndim == 1:
-            matrix = matrix.reshape(1, -1)
-        if matrix.shape[0] != len(valid_texts):
-            raise EmbeddingError(
-                f"Expected {len(valid_texts)} embeddings, got {matrix.shape[0]}."
-            )
-        if not np.all(np.isfinite(matrix)):
-            raise EmbeddingError("Generated embeddings contain NaN or infinite values.")
-        return matrix
+        return self._validate_output_matrix(raw, expected_rows=len(valid_texts))
 
     def embed_text(self, text: str) -> np.ndarray:
-        """Embed a single text string and return a 1D float32 vector."""
-        return self.embed_batch([text])[0]
+        """Embed a single text string and return a validated 1D float32 vector."""
+        vec = self.embed_batch([text])[0]
+        if vec.ndim != 1 or vec.shape[0] != self.embedding_dimension:
+            raise EmbeddingError(
+                f"Expected 1D embedding of length {self.embedding_dimension}, got shape {vec.shape}."
+            )
+        return vec
 
     def embed_query(self, query: str) -> np.ndarray:
-        """Embed a user query using the same model configuration as chunks."""
+        """Embed a user query, rejecting empty or over-limit queries explicitly."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Query must be a non-empty string.")
+        self._check_token_limits([query], kind="query", labels=["Query"])
         return self.embed_text(query)
 
     def embed_chunks(self, chunks: Sequence[Chunk]) -> list[EmbeddedChunk]:
-        """Embed document chunks while preserving identity and citation metadata.
+        """Embed document chunks while preserving identity and model metadata.
 
-        Detects chunks whose token count exceeds the model's `max_seq_length`
-        and marks `truncated=True` with a warning so silent truncation is visible.
+        Rejects any chunk exceeding `max_seq_length` so silently truncated vectors
+        cannot enter the searchable index or database.
         """
         if not chunks:
             return []
 
-        max_tokens = self.max_seq_length
         texts = [chunk.text for chunk in chunks]
-        token_counts = [self.count_tokens(text) for text in texts]
+        labels = [f"Chunk '{chunk.chunk_id}' ({chunk.document_name} p{chunk.page_number})" for chunk in chunks]
+        token_counts = self._check_token_limits(texts, kind="chunk", labels=labels)
         matrix = self.embed_batch(texts)
+        revision = self.model_revision
+        dim = int(matrix.shape[1])
 
-        embedded: list[EmbeddedChunk] = []
-        truncated_ids: list[str] = []
-        for chunk, vector, token_count in zip(chunks, matrix, token_counts):
-            is_truncated = (
-                max_tokens is not None
-                and token_count is not None
-                and token_count > max_tokens
+        return [
+            EmbeddedChunk(
+                chunk_id=chunk.chunk_id,
+                document_id=chunk.document_id,
+                document_name=chunk.document_name,
+                document_version=chunk.document_version,
+                tenant_id=chunk.tenant_id,
+                page_number=chunk.page_number,
+                text=chunk.text,
+                embedding=vector,
+                model_name=self.model_name,
+                model_revision=revision,
+                embedding_dimension=dim,
+                normalized=self.normalize_embeddings,
+                token_count=token_count,
+                truncated=False,
             )
-            if is_truncated:
-                truncated_ids.append(chunk.chunk_id)
-            embedded.append(
-                EmbeddedChunk(
-                    chunk_id=chunk.chunk_id,
-                    document_id=chunk.document_id,
-                    document_name=chunk.document_name,
-                    document_version=chunk.document_version,
-                    tenant_id=chunk.tenant_id,
-                    page_number=chunk.page_number,
-                    text=chunk.text,
-                    embedding=vector,
-                    model_name=self.model_name,
-                    token_count=token_count,
-                    truncated=is_truncated,
-                )
-            )
-
-        if truncated_ids:
-            warnings.warn(
-                f"{len(truncated_ids)} chunk(s) exceeded max_seq_length "
-                f"({max_tokens} tokens) for '{self.model_name}' and will be truncated: "
-                f"{', '.join(truncated_ids[:5])}",
-                UserWarning,
-                stacklevel=2,
-            )
-        return embedded
+            for chunk, vector, token_count in zip(chunks, matrix, token_counts)
+        ]
 
 
 def main() -> None:
@@ -229,6 +335,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--overlap", type=int, default=DEFAULT_OVERLAP)
+    parser.add_argument("--offline", action="store_true", help="Load model from local cache only.")
     args = parser.parse_args()
 
     pdf_paths = sorted(args.folder.glob("*.pdf"))
@@ -242,7 +349,11 @@ def main() -> None:
         total_pages += len(pages)
         all_chunks.extend(chunk_pages(pages, size=args.size, overlap=args.overlap))
 
-    embedder = LocalEmbedder(model_name=args.model, batch_size=args.batch_size)
+    embedder = LocalEmbedder(
+        model_name=args.model,
+        batch_size=args.batch_size,
+        offline_mode=args.offline or None,
+    )
 
     load_start = time.perf_counter()
     embedder.load()
@@ -259,6 +370,7 @@ def main() -> None:
     token_counts = [item.token_count for item in embedded_chunks if item.token_count is not None]
 
     print(f"Model: {embedder.model_name}")
+    print(f"Model revision: {embedder.model_revision or 'unknown'}")
     print(f"Max sequence length: {embedder.max_seq_length} tokens")
     print(f"Documents processed: {len(pdf_paths)}")
     print(f"Pages extracted: {total_pages}")
@@ -272,11 +384,13 @@ def main() -> None:
         print(f"Chunk token range: min={min(token_counts)}, max={max(token_counts)}")
     print(f"Model load time: {load_seconds:.3f}s")
     print(f"Embedding generation time: {encode_seconds:.3f}s")
-    print(f"First chunk ID: {embedded_chunks[0].chunk_id} ({embedded_chunks[0].document_name} p{embedded_chunks[0].page_number})")
+    print(
+        f"First chunk ID: {embedded_chunks[0].chunk_id} "
+        f"({embedded_chunks[0].document_name} p{embedded_chunks[0].page_number})"
+    )
     print(f"First embedding L2 norm: {first_norm:.6f}")
     print(f"First embedding (first 8 dims): {sample_values}")
 
 
 if __name__ == "__main__":
     main()
-

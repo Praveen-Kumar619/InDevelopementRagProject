@@ -1,6 +1,7 @@
 """Unit and integration tests for local embedding generation."""
 
-import warnings
+import sys
+import types
 
 import numpy as np
 import pytest
@@ -9,12 +10,16 @@ from app.embeddings.embedder import (
     DEFAULT_MODEL_NAME,
     EmbeddingError,
     LocalEmbedder,
+    TokenLimitExceededError,
     build_embedding_matrix,
 )
 from app.ingestion.chunker import Chunk
 
 
 class _FakeTokenizer:
+    def __init__(self, name_or_path: str = "fake/model") -> None:
+        self.name_or_path = name_or_path
+
     def encode(self, text: str, add_special_tokens: bool = True, truncation: bool = False) -> list[int]:
         tokens = text.split()
         extra = 2 if add_special_tokens else 0
@@ -24,11 +29,21 @@ class _FakeTokenizer:
 class _FakeModel:
     """Deterministic lightweight stand-in for unit tests."""
 
-    def __init__(self, dim: int = 4, max_seq_length: int = 10, return_nan: bool = False) -> None:
+    def __init__(
+        self,
+        dim: int = 4,
+        max_seq_length: int = 10,
+        return_nan: bool = False,
+        return_inf: bool = False,
+        custom_output: np.ndarray | None = None,
+        tokenizer_path: str = "fake/model",
+    ) -> None:
         self._dim = dim
         self.max_seq_length = max_seq_length
-        self.tokenizer = _FakeTokenizer()
+        self.tokenizer = _FakeTokenizer(name_or_path=tokenizer_path)
         self.return_nan = return_nan
+        self.return_inf = return_inf
+        self.custom_output = custom_output
         self.last_batch_size: int | None = None
 
     def get_embedding_dimension(self) -> int:
@@ -43,14 +58,18 @@ class _FakeModel:
         show_progress_bar: bool = False,
     ) -> np.ndarray:
         self.last_batch_size = batch_size
+        if self.custom_output is not None:
+            return self.custom_output
         vectors = []
         for idx, text in enumerate(texts):
             vec = np.array([len(text) + 1, idx + 1, 2.0, 0.5], dtype=np.float32)[: self._dim]
             if self.return_nan:
                 vec[0] = np.nan
+            if self.return_inf:
+                vec[0] = np.inf
             if normalize_embeddings:
                 norm = np.linalg.norm(vec)
-                if norm > 0:
+                if np.isfinite(norm) and norm > 0:
                     vec = vec / norm
             vectors.append(vec)
         return np.vstack(vectors).astype(np.float32)
@@ -113,15 +132,31 @@ def test_invalid_embedder_config_raises_value_error():
         LocalEmbedder(batch_size=0)
 
 
-def test_non_finite_embedding_raises_error():
-    embedder = LocalEmbedder(model=_FakeModel(dim=4, return_nan=True))
-
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"return_nan": True},
+        {"return_inf": True},
+        {"custom_output": np.ones((1, 3), dtype=np.float32)},  # wrong embedding dim
+        {"custom_output": np.ones((1, 1, 4), dtype=np.float32)},  # unexpected 3D output
+        {"custom_output": np.ones((2, 4), dtype=np.float32)},  # wrong batch size
+        {"custom_output": np.ones((4,), dtype=np.float32)},  # unexpected 1D batch output
+        {"custom_output": np.full((1, 4), 2.0, dtype=np.float32)},  # not unit normalized
+    ],
+)
+def test_invalid_model_outputs_raise_embedding_error(kwargs):
+    embedder = LocalEmbedder(model=_FakeModel(dim=4, **kwargs), normalize_embeddings=True)
     with pytest.raises(EmbeddingError):
-        embedder.embed_text("hello")
+        embedder.embed_batch(["valid text"])
 
 
 def test_embed_chunks_preserves_metadata_and_matrix_shape():
-    embedder = LocalEmbedder(model=_FakeModel(dim=4, max_seq_length=20))
+    fake = _FakeModel(
+        dim=4,
+        max_seq_length=20,
+        tokenizer_path="/cache/snapshots/1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    )
+    embedder = LocalEmbedder(model=fake)
     chunks = [
         _sample_chunk("uuid-1:v1:p1:c1", "uuid-1", "hr.pdf", 1, "annual leave policy"),
         _sample_chunk("uuid-2:v1:p2:c1", "uuid-2", "finance.pdf", 2, "expense approval rule"),
@@ -138,24 +173,42 @@ def test_embed_chunks_preserves_metadata_and_matrix_shape():
     assert embedded[0].tenant_id == "tenant-a"
     assert embedded[0].page_number == 1
     assert embedded[0].model_name == DEFAULT_MODEL_NAME
+    assert embedded[0].model_revision == "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+    assert embedded[0].embedding_dimension == 4
+    assert embedded[0].normalized is True
     assert embedded[0].token_count == 5  # 3 words + 2 special tokens
     assert embedded[0].truncated is False
 
 
-def test_embed_chunks_flags_and_warns_on_truncation():
+def test_token_limit_below_at_and_above_for_chunks_and_queries():
+    # max_seq_length=5 means at most 3 words + 2 special tokens.
     embedder = LocalEmbedder(model=_FakeModel(dim=4, max_seq_length=5))
-    long_chunk = _sample_chunk("uuid-1:v1:p1:c1", "uuid-1", "hr.pdf", 1, "one two three four five")
 
-    with pytest.warns(UserWarning, match="exceeded max_seq_length"):
-        embedded = embedder.embed_chunks([long_chunk])
+    below = _sample_chunk("c-below", "d1", "hr.pdf", 1, "one two")
+    at_limit = _sample_chunk("c-at", "d1", "hr.pdf", 1, "one two three")
+    above = _sample_chunk("c-above", "d1", "hr.pdf", 1, "one two three four")
 
-    assert embedded[0].token_count == 7
-    assert embedded[0].truncated is True
+    embedded = embedder.embed_chunks([below, at_limit])
+    assert [item.token_count for item in embedded] == [4, 5]
+    assert embedder.embed_query("one two three").shape == (4,)
+
+    with pytest.raises(TokenLimitExceededError, match="max_seq_length"):
+        embedder.embed_chunks([above])
+    with pytest.raises(TokenLimitExceededError, match="max_seq_length"):
+        embedder.embed_query("one two three four")
 
 
-def test_invalid_model_name_raises_embedding_error():
-    embedder = LocalEmbedder(model_name="nonexistent-org/does-not-exist-rag-test-model")
-    with pytest.raises(EmbeddingError):
+def test_model_load_failure_is_deterministic_without_network(monkeypatch):
+    fake_st_module = types.SimpleNamespace()
+
+    def _fail_load(name, **kwargs):
+        raise OSError("model not found in cache")
+
+    fake_st_module.SentenceTransformer = _fail_load
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st_module)
+
+    embedder = LocalEmbedder(model_name="missing/model", offline_mode=True)
+    with pytest.raises(EmbeddingError, match="offline mode"):
         embedder.load()
 
 
@@ -163,9 +216,7 @@ def test_invalid_model_name_raises_embedding_error():
 def test_real_model_embeds_text_with_384_dimensions():
     embedder = LocalEmbedder(model_name=DEFAULT_MODEL_NAME, normalize_embeddings=True)
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        vec = embedder.embed_text("Full-time employees receive 18 days of paid annual leave.")
+    vec = embedder.embed_text("Full-time employees receive 18 days of paid annual leave.")
 
     assert embedder.embedding_dimension == 384
     assert embedder.max_seq_length == 256
@@ -173,4 +224,3 @@ def test_real_model_embeds_text_with_384_dimensions():
     assert vec.dtype == np.float32
     assert np.all(np.isfinite(vec))
     assert np.isclose(np.linalg.norm(vec), 1.0, atol=1e-5)
-

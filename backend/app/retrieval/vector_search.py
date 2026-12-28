@@ -1,4 +1,4 @@
-"""Vectorized NumPy cosine similarity search for embedded document chunks."""
+"""Vectorized NumPy cosine similarity search with aligned immutable index."""
 
 import argparse
 from collections.abc import Sequence
@@ -12,7 +12,7 @@ from app.embeddings.embedder import (
     DEFAULT_MODEL_NAME,
     EmbeddedChunk,
     LocalEmbedder,
-    build_embedding_matrix,
+    TokenLimitExceededError,
 )
 from app.ingestion.chunker import DEFAULT_OVERLAP, DEFAULT_SIZE, Chunk, chunk_pages
 from app.ingestion.pdf_loader import extract_pages
@@ -29,8 +29,8 @@ DEMO_QUERIES: tuple[str, ...] = (
 )
 
 # Ground-truth (document_name, page_number) for the 6 answerable demo queries.
-# The maternity leave query is intentionally excluded because it is unsupported
-# by the sample corpus and is used only to inspect out-of-scope similarity scores.
+# Each query maps to a single relevant source page. The maternity leave query is
+# intentionally excluded because it is unsupported by the sample corpus.
 EVAL_QUERIES: tuple[tuple[str, str, int], ...] = (
     ("How many vacation days do employees receive?", "hr_leave_policy.pdf", 1),
     ("How much paid sick leave is available?", "hr_leave_policy.pdf", 2),
@@ -39,6 +39,10 @@ EVAL_QUERIES: tuple[tuple[str, str, int], ...] = (
     ("How quickly must engineers acknowledge critical incidents?", "engineering_incident_guide.pdf", 1),
     ("How long does the post-incident review take?", "engineering_incident_guide.pdf", 2),
 )
+
+
+class EmbeddingCompatibilityError(ValueError):
+    """Raised when query and index embeddings come from incompatible model spaces."""
 
 
 @dataclass(frozen=True)
@@ -56,10 +60,108 @@ class SearchResult:
     text: str
 
 
+@dataclass(frozen=True)
+class VectorIndex:
+    """Immutable structure keeping embedding rows and chunk metadata in lockstep.
+
+    `matrix` is copied and marked read-only so external mutation or reordering
+    cannot silently misalign vectors and document citations.
+    """
+
+    chunks: tuple[EmbeddedChunk, ...]
+    chunk_ids: tuple[str, ...]
+    matrix: np.ndarray
+    model_name: str
+    embedding_dimension: int
+    model_revision: str | None = None
+    normalized: bool = True
+
+    def __post_init__(self) -> None:
+        if len(self.chunks) != len(self.chunk_ids) or len(self.chunks) != self.matrix.shape[0]:
+            raise ValueError("VectorIndex chunks, chunk_ids, and matrix rows must stay aligned.")
+        if self.matrix.ndim != 2 or self.matrix.shape[1] != self.embedding_dimension:
+            raise ValueError(
+                f"VectorIndex matrix shape {self.matrix.shape} does not match "
+                f"embedding_dimension={self.embedding_dimension}."
+            )
+
+
+def build_vector_index(embedded_chunks: Sequence[EmbeddedChunk]) -> VectorIndex:
+    """Validate embeddings and build an immutable, aligned `VectorIndex`.
+
+    Rejects mixed models, mixed revisions, mismatched dimensions, non-finite
+    values, and zero-norm document vectors before they can enter search results.
+    """
+    if not embedded_chunks:
+        raise ValueError("Cannot build a VectorIndex from an empty chunk sequence.")
+
+    chunks_tuple = tuple(embedded_chunks)
+    model_name = chunks_tuple[0].model_name
+    model_revision = chunks_tuple[0].model_revision
+    normalized = chunks_tuple[0].normalized
+    vectors: list[np.ndarray] = []
+
+    for chunk in chunks_tuple:
+        if not chunk.model_name or not chunk.model_name.strip():
+            raise EmbeddingCompatibilityError(
+                f"Chunk '{chunk.chunk_id}' is missing embedding model_name metadata."
+            )
+        if chunk.model_name != model_name:
+            raise EmbeddingCompatibilityError(
+                f"Cannot mix embeddings from different models in one index: "
+                f"'{model_name}' vs '{chunk.model_name}' (chunk '{chunk.chunk_id}')."
+            )
+        if chunk.model_revision != model_revision:
+            raise EmbeddingCompatibilityError(
+                f"Cannot mix embeddings from different model revisions for '{model_name}': "
+                f"'{model_revision}' vs '{chunk.model_revision}' (chunk '{chunk.chunk_id}')."
+            )
+        vec = np.asarray(chunk.embedding, dtype=np.float32)
+        if vec.ndim != 1:
+            raise ValueError(
+                f"Embedding for chunk '{chunk.chunk_id}' must be 1D, got shape {vec.shape}."
+            )
+        if not np.all(np.isfinite(vec)):
+            raise ValueError(
+                f"Embedding for chunk '{chunk.chunk_id}' contains NaN or infinite values."
+            )
+        if chunk.embedding_dimension not in (0, vec.shape[0]):
+            raise EmbeddingCompatibilityError(
+                f"Chunk '{chunk.chunk_id}' reports embedding_dimension={chunk.embedding_dimension} "
+                f"but vector has length {vec.shape[0]}."
+            )
+        if float(np.linalg.norm(vec)) == 0.0:
+            raise ValueError(
+                f"Chunk '{chunk.chunk_id}' has a zero-norm embedding vector and cannot be indexed."
+            )
+        vectors.append(vec)
+
+    dims = {vec.shape[0] for vec in vectors}
+    if len(dims) != 1:
+        raise EmbeddingCompatibilityError(
+            f"Inconsistent embedding dimensions in index for '{model_name}': {dims}."
+        )
+
+    matrix = np.vstack(vectors).astype(np.float32, copy=True)
+    matrix.flags.writeable = False
+
+    return VectorIndex(
+        chunks=chunks_tuple,
+        chunk_ids=tuple(chunk.chunk_id for chunk in chunks_tuple),
+        matrix=matrix,
+        model_name=model_name,
+        embedding_dimension=int(matrix.shape[1]),
+        model_revision=model_revision,
+        normalized=normalized,
+    )
+
+
 def cosine_similarities(query_vector: np.ndarray, matrix: np.ndarray) -> np.ndarray:
     """Compute cosine similarity between one query vector (D,) and matrix (N, D).
 
-    Zero-norm vectors safely yield a similarity score of 0.0 instead of NaN.
+    Zero-norm vectors safely yield a mathematical similarity score of 0.0 instead
+    of NaN. Search entry points (`build_vector_index` and `search_index`) reject
+    zero-norm vectors so invalid embeddings never produce misleading rankings.
     """
     query = np.asarray(query_vector, dtype=np.float32)
     docs = np.asarray(matrix, dtype=np.float32)
@@ -94,109 +196,211 @@ def cosine_similarities(query_vector: np.ndarray, matrix: np.ndarray) -> np.ndar
     return np.clip(scores, -1.0, 1.0)
 
 
-def search_by_vector(
+def _validate_compatibility(
+    index: VectorIndex,
     query_vector: np.ndarray,
-    embedded_chunks: Sequence[EmbeddedChunk],
+    *,
+    query_model_name: str | None,
+    query_model_revision: str | None,
+) -> np.ndarray:
+    """Ensure query vector and index belong to the same embedding space."""
+    if query_model_name is not None and query_model_name != index.model_name:
+        raise EmbeddingCompatibilityError(
+            f"Query embedding model '{query_model_name}' does not match "
+            f"index model '{index.model_name}'."
+        )
+    if (
+        query_model_revision is not None
+        and index.model_revision is not None
+        and query_model_revision != index.model_revision
+    ):
+        raise EmbeddingCompatibilityError(
+            f"Query model revision '{query_model_revision}' does not match "
+            f"index model revision '{index.model_revision}' for '{index.model_name}'."
+        )
+
+    query = np.asarray(query_vector, dtype=np.float32)
+    if query.ndim != 1:
+        raise ValueError(f"query_vector must be 1D, got shape {query.shape}.")
+    if query.shape[0] != index.embedding_dimension:
+        raise EmbeddingCompatibilityError(
+            f"Dimension mismatch: query has {query.shape[0]} dims, "
+            f"index expects {index.embedding_dimension} dims."
+        )
+    if not np.all(np.isfinite(query)):
+        raise ValueError("query_vector contains NaN or infinite values.")
+    if float(np.linalg.norm(query)) == 0.0:
+        raise ValueError(
+            "Query embedding has zero magnitude (norm=0) and cannot be ranked meaningfully."
+        )
+    return query
+
+
+def search_index(
+    query_vector: np.ndarray,
+    index: VectorIndex,
     top_k: int = 3,
     *,
-    matrix: np.ndarray | None = None,
+    query_model_name: str | None = None,
+    query_model_revision: str | None = None,
 ) -> list[SearchResult]:
-    """Rank embedded chunks by cosine similarity against a query vector.
+    """Rank chunks inside an aligned `VectorIndex` by cosine similarity.
 
     Ties are broken deterministically by `chunk_id` in ascending order.
     """
     if top_k < 1:
         raise ValueError("top_k must be >= 1.")
+
+    query = _validate_compatibility(
+        index,
+        query_vector,
+        query_model_name=query_model_name,
+        query_model_revision=query_model_revision,
+    )
+    scores = cosine_similarities(query, index.matrix)
+    ranked_indices = sorted(
+        range(len(index.chunks)),
+        key=lambda idx: (-float(scores[idx]), index.chunk_ids[idx]),
+    )
+
+    return [
+        SearchResult(
+            rank=rank,
+            score=float(scores[idx]),
+            chunk_id=index.chunks[idx].chunk_id,
+            document_id=index.chunks[idx].document_id,
+            document_name=index.chunks[idx].document_name,
+            document_version=index.chunks[idx].document_version,
+            tenant_id=index.chunks[idx].tenant_id,
+            page_number=index.chunks[idx].page_number,
+            text=index.chunks[idx].text,
+        )
+        for rank, idx in enumerate(ranked_indices[:top_k], start=1)
+    ]
+
+
+def search_by_vector(
+    query_vector: np.ndarray,
+    embedded_chunks: Sequence[EmbeddedChunk],
+    top_k: int = 3,
+    *,
+    query_model_name: str | None = None,
+    query_model_revision: str | None = None,
+) -> list[SearchResult]:
+    """Convenience wrapper that builds a validated `VectorIndex` and searches it."""
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1.")
     if not embedded_chunks:
         return []
-
-    doc_matrix = (
-        build_embedding_matrix(embedded_chunks) if matrix is None else matrix
+    index = build_vector_index(embedded_chunks)
+    return search_index(
+        query_vector,
+        index,
+        top_k=top_k,
+        query_model_name=query_model_name,
+        query_model_revision=query_model_revision,
     )
-    if doc_matrix.shape[0] != len(embedded_chunks):
-        raise ValueError(
-            f"matrix row count ({doc_matrix.shape[0]}) does not match "
-            f"number of chunks ({len(embedded_chunks)})."
-        )
-
-    scores = cosine_similarities(query_vector, doc_matrix)
-    # Deterministic tie-breaking: highest score first, then chunk_id ascending.
-    ranked_indices = sorted(
-        range(len(embedded_chunks)),
-        key=lambda idx: (-float(scores[idx]), embedded_chunks[idx].chunk_id),
-    )
-
-    results: list[SearchResult] = []
-    for rank, idx in enumerate(ranked_indices[:top_k], start=1):
-        chunk = embedded_chunks[idx]
-        results.append(
-            SearchResult(
-                rank=rank,
-                score=float(scores[idx]),
-                chunk_id=chunk.chunk_id,
-                document_id=chunk.document_id,
-                document_name=chunk.document_name,
-                document_version=chunk.document_version,
-                tenant_id=chunk.tenant_id,
-                page_number=chunk.page_number,
-                text=chunk.text,
-            )
-        )
-    return results
 
 
 def search_chunks(
     query: str,
     embedder: LocalEmbedder,
-    embedded_chunks: Sequence[EmbeddedChunk],
+    target: VectorIndex | Sequence[EmbeddedChunk],
     top_k: int = 3,
-    *,
-    matrix: np.ndarray | None = None,
 ) -> list[SearchResult]:
-    """Embed a user query with `embedder` and retrieve the top-K similar chunks."""
-    if not embedded_chunks:
-        if top_k < 1:
-            raise ValueError("top_k must be >= 1.")
-        return []
+    """Embed a user query and retrieve the top-K compatible chunks.
+
+    Passing a pre-built `VectorIndex` avoids rebuilding the matrix per query.
+    """
+    if top_k < 1:
+        raise ValueError("top_k must be >= 1.")
+    if isinstance(target, VectorIndex):
+        index = target
+    else:
+        if not target:
+            return []
+        index = build_vector_index(target)
+
     query_vector = embedder.embed_query(query)
-    return search_by_vector(query_vector, embedded_chunks, top_k=top_k, matrix=matrix)
+    return search_index(
+        query_vector,
+        index,
+        top_k=top_k,
+        query_model_name=embedder.model_name,
+        query_model_revision=embedder.model_revision,
+    )
 
 
-def evaluate_retrieval(
-    eval_cases: Sequence[tuple[str, str, int]],
-    embedder: LocalEmbedder,
-    embedded_chunks: Sequence[EmbeddedChunk],
+def compute_ranking_metrics(
+    ranked_results: Sequence[Sequence[tuple[str, int]]],
+    expected_targets: Sequence[tuple[str, int]],
     *,
     ks: Sequence[int] = (1, 3),
-    matrix: np.ndarray | None = None,
 ) -> dict[str, float]:
-    """Compute preliminary Recall@K and MRR against (query, doc_name, page) tuples."""
-    if not eval_cases:
-        raise ValueError("eval_cases must not be empty.")
-    max_k = max(ks)
-    recall_hits = {k: 0 for k in ks}
+    """Compute Recall@K and truncated MRR@max(ks) from pre-ranked (doc, page) hits.
+
+    Assumes exactly one relevant `(document_name, page_number)` per query.
+    Because only the top `max(ks)` results are inspected, the reciprocal rank
+    metric is truncated MRR (`MRR@max(ks)`), not unrestricted MRR.
+    """
+    if not expected_targets:
+        raise ValueError("expected_targets must not be empty.")
+    if len(ranked_results) != len(expected_targets):
+        raise ValueError("ranked_results and expected_targets must have equal length.")
+    if not ks or any(not isinstance(k, int) or isinstance(k, bool) or k < 1 for k in ks):
+        raise ValueError("ks must be a non-empty sequence of positive integers.")
+
+    unique_ks = tuple(sorted(set(ks)))
+    max_k = unique_ks[-1]
+    recall_hits = {k: 0 for k in unique_ks}
     reciprocal_ranks: list[float] = []
 
-    for query, expected_doc, expected_page in eval_cases:
-        results = search_chunks(
-            query, embedder, embedded_chunks, top_k=max_k, matrix=matrix
-        )
+    for results, expected in zip(ranked_results, expected_targets):
         first_hit_rank: int | None = None
-        for res in results:
-            if res.document_name == expected_doc and res.page_number == expected_page:
-                first_hit_rank = res.rank
+        for rank, candidate in enumerate(results[:max_k], start=1):
+            if candidate == expected:
+                first_hit_rank = rank
                 break
         if first_hit_rank is not None:
             reciprocal_ranks.append(1.0 / first_hit_rank)
-            for k in ks:
+            for k in unique_ks:
                 if first_hit_rank <= k:
                     recall_hits[k] += 1
         else:
             reciprocal_ranks.append(0.0)
 
-    metrics = {f"Recall@{k}": recall_hits[k] / len(eval_cases) for k in ks}
-    metrics["MRR"] = sum(reciprocal_ranks) / len(eval_cases)
+    metrics = {f"Recall@{k}": recall_hits[k] / len(expected_targets) for k in unique_ks}
+    metrics[f"MRR@{max_k}"] = sum(reciprocal_ranks) / len(expected_targets)
     return metrics
+
+
+def evaluate_retrieval(
+    eval_cases: Sequence[tuple[str, str, int]],
+    embedder: LocalEmbedder,
+    target: VectorIndex | Sequence[EmbeddedChunk],
+    *,
+    ks: Sequence[int] = (1, 3),
+) -> dict[str, float]:
+    """Run queries and compute preliminary Recall@K and truncated MRR@max(ks).
+
+    Assumes one relevant `(document_name, page_number)` per query.
+    """
+    if not eval_cases:
+        raise ValueError("eval_cases must not be empty.")
+    if not ks or any(not isinstance(k, int) or isinstance(k, bool) or k < 1 for k in ks):
+        raise ValueError("ks must be a non-empty sequence of positive integers.")
+
+    max_k = max(ks)
+    index = target if isinstance(target, VectorIndex) else build_vector_index(target)
+    ranked_results: list[list[tuple[str, int]]] = []
+    expected_targets: list[tuple[str, int]] = []
+
+    for query, expected_doc, expected_page in eval_cases:
+        results = search_chunks(query, embedder, index, top_k=max_k)
+        ranked_results.append([(r.document_name, r.page_number) for r in results])
+        expected_targets.append((expected_doc, expected_page))
+
+    return compute_ranking_metrics(ranked_results, expected_targets, ks=ks)
 
 
 def format_result(query: str, result: SearchResult) -> str:
@@ -213,8 +417,43 @@ def format_result(query: str, result: SearchResult) -> str:
     )
 
 
+def _print_search_results(query: str, results: Sequence[SearchResult]) -> None:
+    print("=" * 72)
+    for res in results:
+        print(format_result(query, res))
+        print("-" * 72)
+
+
+def run_interactive_loop(
+    embedder: LocalEmbedder, index: VectorIndex, top_k: int
+) -> None:
+    """Prompt for user queries repeatedly, reusing the loaded model and index."""
+    print("Interactive search ready. Type 'exit' or 'quit' to stop.")
+    while True:
+        try:
+            raw_query = input("\nEnter query: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting interactive search.")
+            break
+
+        query = raw_query.strip()
+        if not query:
+            print("Please enter a non-empty query.")
+            continue
+        if query.lower() in {"exit", "quit"}:
+            print("Exiting interactive search.")
+            break
+
+        try:
+            results = search_chunks(query, embedder, index, top_k=top_k)
+        except (TokenLimitExceededError, ValueError) as error:
+            print(f"Query error: {error}")
+            continue
+        _print_search_results(query, results)
+
+
 def main() -> None:
-    """Ingest, embed, search demo queries, and report preliminary retrieval metrics."""
+    """Ingest, embed, and search PDFs in demo, single-query, or interactive mode."""
     parser = argparse.ArgumentParser(
         description="Run manual NumPy cosine similarity search over a folder of PDFs."
     )
@@ -224,7 +463,18 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--overlap", type=int, default=DEFAULT_OVERLAP)
+    parser.add_argument("--offline", action="store_true", help="Load model from local cache only.")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--query", help="Run a single user-supplied query.")
+    mode_group.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Start an interactive query loop reusing the loaded model and index.",
+    )
     args = parser.parse_args()
+
+    if args.top_k < 1:
+        raise SystemExit("--top-k must be >= 1")
 
     pdf_paths = sorted(args.folder.glob("*.pdf"))
     if not pdf_paths:
@@ -235,29 +485,40 @@ def main() -> None:
         pages = clean_pages(extract_pages(pdf_path))
         all_chunks.extend(chunk_pages(pages, size=args.size, overlap=args.overlap))
 
-    embedder = LocalEmbedder(model_name=args.model, batch_size=args.batch_size)
+    embedder = LocalEmbedder(
+        model_name=args.model,
+        batch_size=args.batch_size,
+        offline_mode=args.offline or None,
+    )
     embedded_chunks = embedder.embed_chunks(all_chunks)
-    matrix = build_embedding_matrix(embedded_chunks)
+    index = build_vector_index(embedded_chunks)
 
     print(
-        f"Indexed {len(embedded_chunks)} chunks from {len(pdf_paths)} PDFs "
-        f"using {embedder.model_name} (matrix shape: {matrix.shape})\n"
+        f"Indexed {len(index.chunks)} chunks from {len(pdf_paths)} PDFs "
+        f"using {index.model_name} (revision: {index.model_revision or 'unknown'}, "
+        f"matrix shape: {index.matrix.shape})\n"
     )
-    for query in DEMO_QUERIES:
-        results = search_chunks(
-            query, embedder, embedded_chunks, top_k=args.top_k, matrix=matrix
-        )
-        print("=" * 72)
-        for res in results:
-            print(format_result(query, res))
-            print("-" * 72)
 
-    metrics = evaluate_retrieval(
-        EVAL_QUERIES, embedder, embedded_chunks, ks=(1, 3), matrix=matrix
-    )
+    if args.query is not None:
+        query = args.query.strip()
+        if not query:
+            raise SystemExit("--query must be non-empty.")
+        results = search_chunks(query, embedder, index, top_k=args.top_k)
+        _print_search_results(query, results)
+        return
+
+    if args.interactive:
+        run_interactive_loop(embedder, index, top_k=args.top_k)
+        return
+
+    for query in DEMO_QUERIES:
+        results = search_chunks(query, embedder, index, top_k=args.top_k)
+        _print_search_results(query, results)
+
+    metrics = evaluate_retrieval(EVAL_QUERIES, embedder, index, ks=(1, 3))
     print(
         "\nPreliminary retrieval evaluation (6 answerable queries, tiny synthetic "
-        "corpus of 3 PDFs / 6 chunks):"
+        "corpus of 3 PDFs / 6 chunks, single relevant page per query):"
     )
     for name, value in metrics.items():
         print(f"  {name}: {value:.4f}")
@@ -265,4 +526,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

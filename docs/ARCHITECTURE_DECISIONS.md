@@ -38,6 +38,18 @@
     `search_by_vector`) is kept separate from `LocalEmbedder`, so it works identically with future
     embedding models or database comparison benchmarks (pgvector vs. NumPy). Ties break
     deterministically by `(-score, chunk_id)`. Zero vectors return `0.0` instead of `NaN`.
-14. **Offline cache mode (`HF_HUB_OFFLINE=1`):** Verified that after the initial download of
-    `all-MiniLM-L6-v2`, running with `HF_HUB_OFFLINE=1` avoids outbound Hub metadata checks and
-    confirms fully local inference.
+14. **Offline cache mode (`HF_HUB_OFFLINE=1` / `--offline`):** Passes `local_files_only=True`
+    to `SentenceTransformer` so cached local inference makes zero outbound HTTP requests and raises
+    an actionable error if the model is missing locally.
+15. **Immutable `VectorIndex` & model compatibility checks:** `build_vector_index()` constructs a
+    read-only matrix (`matrix.flags.writeable = False`) tightly coupled to `chunks` and
+    `chunk_ids`, preventing silent row/citation misalignment. `search_index()` enforces matching
+    `model_name`, `model_revision` (when known on both sides), and `embedding_dimension` via
+    `EmbeddingCompatibilityError`.
+16. **Strict pre-encoding token limits & zero-vector rejection:** Both oversized chunks and
+    oversized queries raise `TokenLimitExceededError` instead of silently truncating. Zero-norm
+    document vectors are rejected at index time and zero-norm query vectors are rejected at search
+    time, while `cosine_similarities()` remains mathematically well-defined (`0.0`).
+17. **Explicit truncated `MRR@K` naming:** Because `evaluate_retrieval()` only inspects up to
+    `max(ks)` results, the metric is reported as `MRR@{max_k}` (e.g., `MRR@3`), not unrestricted
+    `MRR`. `Recall@K` assumes one relevant `(document_name, page_number)` per query.

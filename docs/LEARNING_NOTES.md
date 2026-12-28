@@ -69,3 +69,19 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
     close to the correct critical-incident top-1 score (`0.4988`).
   High similarity only means *topically near*—groundedness requires reranking, evidence checks,
   and explicit abstention.
+
+## Reliability Concepts (Milestone 5.1)
+- **Embedding space compatibility:** Two different models can both output 384-dim vectors, yet
+  their coordinate axes mean completely different things. Comparing them gives meaningless numbers,
+  so we always validate `model_name`, `model_revision`, and `embedding_dimension`.
+- **Vector-to-metadata alignment:** In vector search, row `i` of the matrix must *always* match
+  chunk `i`. If rows drift out of sync, citations point to the wrong document—and once RBAC is
+  added, that becomes a data-leak vulnerability.
+- **MRR vs. MRR@K:**
+  - **MRR** averages `1 / rank` across all queries over the *entire* corpus (if a relevant doc is
+    at rank 5, it contributes `1/5 = 0.20`).
+  - **MRR@K** only inspects the top `K` results (if the relevant doc is at rank 5 and `K=3`, it
+    contributes `0.0`). Always report the cutoff `@K` honestly.
+- **Model revision caveat:** On Windows with `huggingface_hub` cache, `tokenizer.name_or_path`
+  may report the model ID rather than the snapshot folder hash, so `model_revision` is best-effort
+  and safely falls back to `None` (`unknown`) when not exposed.
