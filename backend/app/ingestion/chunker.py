@@ -14,10 +14,13 @@ DEFAULT_OVERLAP = 150  # characters
 
 @dataclass(frozen=True)
 class Chunk:
-    """A searchable piece of one page."""
+    """A searchable piece of one page with unique, collision-free identity."""
 
     chunk_id: str
+    document_id: str
     document_name: str
+    document_version: int
+    tenant_id: str
     page_number: int
     text: str
 
@@ -64,16 +67,25 @@ def chunk_pages(
     overlap: int = DEFAULT_OVERLAP,
 ) -> list[Chunk]:
     """Chunk each page separately so every chunk has exactly one page number."""
-    return [
-        Chunk(
-            chunk_id=f"{page.document_name}:p{page.page_number}:c{index}",
-            document_name=page.document_name,
-            page_number=page.page_number,
-            text=piece,
-        )
-        for page in pages
-        for index, piece in enumerate(split_text(page.text, size, overlap), start=1)
-    ]
+    chunks: list[Chunk] = []
+    for page in pages:
+        if not page.document_id or not page.document_id.strip():
+            raise ValueError(
+                "PageRecord must have a non-empty document_id to prevent chunk ID collisions"
+            )
+        for index, piece in enumerate(split_text(page.text, size, overlap), start=1):
+            chunks.append(
+                Chunk(
+                    chunk_id=f"{page.document_id}:v{page.document_version}:p{page.page_number}:c{index}",
+                    document_id=page.document_id,
+                    document_name=page.document_name,
+                    document_version=page.document_version,
+                    tenant_id=page.tenant_id,
+                    page_number=page.page_number,
+                    text=piece,
+                )
+            )
+    return chunks
 
 
 def main() -> None:
@@ -90,7 +102,10 @@ def main() -> None:
         chunks.extend(chunk_pages(pages, args.size, args.overlap))
 
     for chunk in chunks:
-        print(f"[{chunk.chunk_id}] {' '.join(chunk.text.split())}")
+        print(
+            f"[{chunk.chunk_id}] ({chunk.document_name} p{chunk.page_number}) "
+            f"{' '.join(chunk.text.split())}"
+        )
     print(f"Total chunks: {len(chunks)}")
 
 

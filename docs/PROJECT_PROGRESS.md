@@ -1,21 +1,34 @@
 # Progress
 
-## Completed (verified on Windows, Python 3.13.9, Anaconda base)
-- Page-level PDF extraction: 5 tests passed; 6 sample pages read.
-- Three fictional sample PDFs.
-- Project virtual environment: created, 5 tests passed inside it (Milestone 1 done).
+## Completed (verified on Windows, Python 3.13.5, project `.venv`)
+- **Milestone 1 — PDF extraction:** Page-level extraction via PyMuPDF with blank/missing/corrupted/password-protected handling. Added UUID4 `document_id`, SHA-256 `content_hash`, `document_version`, and `tenant_id` so documents sharing a filename never collide.
+- **Milestone 2 — Text cleaning:** Unicode normalization, ligature/soft-hyphen/control-character cleanup, whitespace normalization. Improved line-break hyphen handling conservatively (`risk-based`, `long-term`, `multi-factor`, `HR-policy`) and preserved original extracted text in `raw_text`.
+- **Milestone 3 — Chunking:** Baseline 20 tests verified with pytest on handover, then expanded with collision-free chunk IDs (`{document_id}:v{version}:p{page}:c{index}`) and non-empty `document_id` validation.
+- **Milestone 4 — Local embedding generation:**
+  - Installed CPU-only `torch==2.16.0+cpu` and `sentence-transformers==6.3.0` (with existing `numpy==2.5.5` from `pymupdf==2.3`).
+  - Implemented `backend/app/embeddings/embedder.py` with `LocalEmbedder`, `EmbeddedChunk`, `EmbeddingError`, and `build_embedding_matrix`.
+  - Integrated directly with `extract_pages`, `clean_pages`, and `chunk_pages`.
+  - Added token count check and `truncated` flag/warning against the model's `max_seq_length` (256 tokens).
+  - Executed `python -m app.embeddings.embedder ../data/sample_documents`:
+    - Model: `sentence-transformers/all-MiniLM-L6-v2` (384 dims, max 256 tokens)
+    - Documents: 3, Pages: 6, Chunks: 6, Embeddings: 6
+    - Matrix shape: `(6, 384)`, dtype: `float32`, L2 norm: `1.000000`
+    - Truncated chunks: 0 (`min=25`, `max=39` tokens)
+    - Initial load + download time: `58.805s`; encoding time: `0.343s`
+  - Test results: 33 unit tests passed (`pytest -m "not integration"`) + 1 real model integration test passed offline inside the sandbox (`pytest -m integration`).
 
-- Text cleaning: 11 tests passed in total (Milestone 2 done).
-
-## In progress: Milestone 3
-- Chunking: written, awaiting test run on the developer machine.
-
-## Planned
-- Embeddings, similarity search, pgvector, Ollama, citations.
+## Planned (not yet implemented)
+- Milestone 5: Manual NumPy vector similarity search (cosine similarity, Top-K ranking, evaluation baseline).
+- Milestone 6: PostgreSQL + pgvector persistent storage.
+- Milestone 7: Basic local RAG generation with Ollama and citations.
+- Phase 2+: Advanced ingestion, BM25/hybrid/RRF/reranking, LangChain, LangGraph, RBAC/multi-tenancy, RAGAS, FastAPI, React UI, Docker/CI.
 
 ## Known limitations
-- A split compound word outside the prefix list may lose its hyphen.
+- Heuristic hyphen handling at line breaks can still mis-join uncommon compound words outside the conservative prefix list; `raw_text` is retained so cleaning is reversible.
 - Cleaning removes the column spacing of tables.
 - No OCR, so scanned pages give empty text.
 - Tables and multi-column pages may come out in an odd order.
 - Page numbers are positions in the file, which can differ from printed numbers.
+- Character-based chunking (800 chars, 150 overlap) is not yet token-aware; chunks exceeding `all-MiniLM-L6-v2`'s 256-token limit are flagged/warned rather than automatically split.
+- `all-MiniLM-L6-v2` is English-focused; multilingual or stronger enterprise embedding models should be benchmarked later.
+- Local embeddings live in memory only (no vector database yet).

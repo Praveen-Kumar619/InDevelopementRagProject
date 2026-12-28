@@ -3,9 +3,14 @@
 ## Ingestion
 Turning files into data the system can search.
 
-## Metadata
-Information about the text: here, the file name and page number. It must travel with
-the text from the start, because it cannot be reliably guessed later.
+## Metadata & Document Identity
+Information about the text: document ID, content hash, version, tenant ID, file name,
+and page number. It must travel with the text from the start, because it cannot be
+reliably guessed later.
+- **Document ID (UUID4):** Logical identity of a document, independent of filename.
+  Prevents collisions when two organizations upload different files both named `policy.pdf`.
+- **Content hash (SHA-256):** Fingerprint of the exact file bytes, used for deduplication
+  and detecting whether a file changed between versions.
 
 ## Text layer
 A digital PDF stores characters and their positions. A scanned page is only a picture,
@@ -15,11 +20,35 @@ so it needs OCR.
 1. Why one record per page instead of one string per file?
 2. Why keep blank pages?
 3. Why can a scanned PDF return no text?
+4. Why shouldn't a filename be used as a chunk ID?
 
 ## Text cleaning
 The same content should look the same to search. A hyphen at a line end is ambiguous,
-so the cleaner uses rules of thumb that can be wrong.
+so the cleaner uses conservative rules of thumb that can still be wrong. Storing
+`raw_text` ensures we can always inspect or re-clean the original text later.
 
 ## Chunking
 Search works on focused pieces. Larger chunks keep more context but mix topics;
 overlap protects facts near a boundary at the cost of repeated text.
+Character-based chunk sizes do not map 1:1 to model tokens—an 800-character chunk of
+dense codes or short words can exceed a 256-token embedding limit and be silently truncated.
+
+## Embeddings (Milestone 4)
+- **What an embedding is:** A fixed-length list (vector) of numbers representing the
+  meaning of a piece of text.
+- **Why computers need numbers:** Computers cannot directly compare English sentences
+  by meaning; numerical vectors let us measure distance and angle mathematically.
+- **Dimensions:** `all-MiniLM-L6-v2` outputs 384 floats per input. Each dimension does
+  not correspond to a single dictionary word; meaning is distributed across all 384 numbers.
+- **Embedding model vs. generative LLM:** An embedding model maps text -> vector for
+  comparison and retrieval. A generative LLM predicts the next token to write answers.
+- **Why embed both chunks and queries:** Both must live in the exact same vector space
+  so a question like *"How many vacation days do I get?"* lands close to *"Full-time
+  employees receive 18 days of paid annual leave per year."*
+- **Why we don't train our own:** `all-MiniLM-L6-v2` was pretrained with contrastive
+  learning on massive sentence-pair datasets (over 1 billion pairs). Using it locally
+  gives strong zero-cost semantic representations out of the box.
+- **L2 normalization:** Scaling each vector to length `1.0` means cosine similarity
+  simplifies to a fast dot product (we will implement and inspect this in Milestone 5).
+- **Silent truncation risk:** If a chunk has more tokens than `max_seq_length` (256 for
+  `all-MiniLM-L6-v2`), the tokenizer drops the tail of the text unless we detect it.

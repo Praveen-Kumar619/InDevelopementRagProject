@@ -1,3 +1,8 @@
-# Versions that passed the Milestone 1 tests on Windows, Python 3.13.9.
+# Versions verified on Windows, Python 3.13.5.
+# For CPU-only PyTorch, install with:
+#   python -m pip install torch==2.16.0+cpu --index-url https://download.pytorch.org/whl/cpu
 pymupdf==2.3
 pytest==8.4.2
+numpy==2.5.5
+torch==2.16.0+cpu
+sentence-transformers==6.3.0

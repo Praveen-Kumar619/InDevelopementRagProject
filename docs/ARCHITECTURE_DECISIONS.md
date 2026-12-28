@@ -4,9 +4,33 @@
 2. Blank pages are kept, so missing text is visible and numbering is complete.
 3. PyMuPDF, as requested. It is AGPL-3.0 or commercial: review before distributing
    the app or offering it as a service.
-4. Only Milestone 1 dependencies are listed; others are added when first used.
-5. Pinned pymupdf 2.3. Version 2 bundles layout analysis and extra dependencies.
-   We currently use only plain text extraction (get_text).
+4. Only dependencies needed for completed milestones are listed in `backend/requirements.txt`.
+5. Pinned `pymupdf==2.3`. Version 2 bundles layout analysis and extra dependencies
+   (including `numpy` and `onnxruntime`). We currently use only plain text extraction (`get_text`).
 6. Chunks never cross pages, so each has one page citation. Sizes are in characters
-   (800, overlap 150) as a starting point, to be checked against the embedding model
-   and evaluated later.
+   (800, overlap 150) as a starting baseline, to be compared against token-aware chunking later.
+7. **Collision-free document identity:** Each extracted file receives a single UUID4 `document_id`
+   shared across all its pages (or a caller-supplied `document_id` for new versions of the same
+   logical document), separate from its SHA-256 `content_hash` (for future deduplication) and
+   `document_name` (for human-readable citations). `document_version` (default `1`) and `tenant_id`
+   (default `"default"`) anticipate future versioning and multi-tenant isolation. Chunk IDs follow
+   `{document_id}:v{document_version}:p{page_number}:c{index}`.
+8. **Conservative hyphen-break cleaning & reversibility:** Keep `KEEP_HYPHEN_PREFIXES` small and
+   conservative (18 prefixes; avoiding ambiguous prefixes like `re-`, `pre-`, `sub-`, `co-`), and
+   also preserve hyphens after uppercase acronyms (`first.isupper() and len(first) >= 2`, e.g.,
+   `HR-policy`). `clean_pages()` stores the uncleaned text in `PageRecord.raw_text` so cleaning is
+   never irreversible.
+9. **Python 3.13.5 & CPU-only ML stack:** Created an isolated project `.venv` on Python 3.13.5.
+   Verified native wheels and compatibility for `numpy==2.5.5`, `torch==2.16.0+cpu`, and
+   `sentence-transformers==6.3.0`. Chose CPU-only PyTorch to keep the environment lightweight and
+   zero-cost without multi-GB CUDA downloads.
+10. **Initial embedding model (`sentence-transformers/all-MiniLM-L6-v2`):** Chosen for fast CPU
+    inference, 384-dimensional compact vectors, Apache-2.0 licence, and strong English semantic
+    similarity baseline. It uses a 256-token max sequence length; `LocalEmbedder.embed_chunks()`
+    counts tokens without truncation and warns/flags `truncated=True` if a chunk exceeds the limit.
+11. **In-memory NumPy arrays & lazy cached loading:** `EmbeddedChunk.embedding` stores a 1D
+    `float32` NumPy array (no list conversion during computation). `LocalEmbedder` loads the model
+    once and caches it on the instance. Eager imports were kept out of `app/embeddings/__init__.py`
+    to avoid `runpy` warnings when executing `python -m app.embeddings.embedder`.
+12. **Prefer `get_embedding_dimension()`** (with fallback to `get_sentence_embedding_dimension()`)
+    to align with `sentence-transformers==6.3.0` and avoid `FutureWarning`.

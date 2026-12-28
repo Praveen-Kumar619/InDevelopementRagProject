@@ -1,6 +1,8 @@
 """Extract text from PDF files, one record per page."""
 
 import argparse
+import hashlib
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,19 +15,53 @@ class PDFLoadError(Exception):
 
 @dataclass(frozen=True)
 class PageRecord:
-    """The text of one page, plus where it came from."""
+    """The text of one page, plus identity and citation metadata."""
 
     document_name: str
     page_number: int  # 1 = first page of the file
     total_pages: int
     text: str
+    document_id: str = ""
+    content_hash: str = ""
+    document_version: int = 1
+    tenant_id: str = "default"
+    raw_text: str | None = None
 
 
-def extract_pages(pdf_path: str | Path) -> list[PageRecord]:
-    """Return one PageRecord for every page, including blank pages."""
+def compute_file_hash(path: Path, chunk_size: int = 65536) -> str:
+    """Return the SHA-256 hex digest of a file's raw bytes."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while block := handle.read(chunk_size):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def extract_pages(
+    pdf_path: str | Path,
+    *,
+    document_id: str | None = None,
+    document_version: int = 1,
+    tenant_id: str = "default",
+) -> list[PageRecord]:
+    """Return one PageRecord for every page, including blank pages.
+
+    A single document_id is shared across all pages of the file. Supply
+    `document_id` when ingesting a new version of an existing logical document;
+    otherwise a new UUID4 is generated independent of the filename.
+    """
     path = Path(pdf_path)
     if not path.is_file():
         raise FileNotFoundError(f"No such file: {path}")
+    if document_id is not None and not document_id.strip():
+        raise ValueError("document_id must be a non-empty string")
+    if document_version < 1:
+        raise ValueError("document_version must be >= 1")
+    if not tenant_id.strip():
+        raise ValueError("tenant_id must be a non-empty string")
+
+    doc_id = document_id.strip() if document_id is not None else str(uuid.uuid4())
+    file_hash = compute_file_hash(path)
 
     try:
         with pymupdf.open(path) as document:
@@ -40,6 +76,10 @@ def extract_pages(pdf_path: str | Path) -> list[PageRecord]:
                     page_number=number,
                     total_pages=total,
                     text=page.get_text("text", sort=True).strip(),
+                    document_id=doc_id,
+                    content_hash=file_hash,
+                    document_version=document_version,
+                    tenant_id=tenant_id,
                 )
                 for number, page in enumerate(document, start=1)
             ]

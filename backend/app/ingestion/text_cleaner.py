@@ -10,8 +10,29 @@ from app.ingestion.pdf_loader import PageRecord
 LIGATURES = str.maketrans(
     {"\ufb00": "ff", "\ufb01": "fi", "\ufb02": "fl", "\ufb03": "ffi", "\ufb04": "ffl"}
 )
-# First halves of words that normally keep their hyphen.
-KEEP_HYPHEN_PREFIXES = {"on", "non", "self", "full", "part", "follow", "well"}
+# First halves of words that normally keep their hyphen at a line break.
+# Kept intentionally small and conservative to avoid preserving broken words
+# like "re-\nquire" or "sub-\nmit".
+KEEP_HYPHEN_PREFIXES = {
+    "on",
+    "non",
+    "self",
+    "full",
+    "part",
+    "follow",
+    "well",
+    "multi",
+    "long",
+    "short",
+    "risk",
+    "cross",
+    "high",
+    "low",
+    "real",
+    "open",
+    "role",
+    "zero",
+}
 
 
 def _fix_hyphen_breaks(text: str) -> str:
@@ -24,6 +45,7 @@ def _fix_hyphen_breaks(text: str) -> str:
         keep = (
             not second[0].islower()  # COVID-19, Finance-HR
             or first.isdigit()  # 3-day
+            or (first.isupper() and len(first) >= 2)  # HR-policy, API-key
             or first.lower() in KEEP_HYPHEN_PREFIXES
             or hyphenated.lower() in lowered  # written that way elsewhere
         )
@@ -46,5 +68,12 @@ def clean_text(text: str) -> str:
 
 
 def clean_pages(pages: list[PageRecord]) -> list[PageRecord]:
-    """Clean every page's text and keep its metadata unchanged."""
-    return [replace(page, text=clean_text(page.text)) for page in pages]
+    """Clean every page's text, keeping metadata and original raw_text."""
+    return [
+        replace(
+            page,
+            text=clean_text(page.text),
+            raw_text=page.text if page.raw_text is None else page.raw_text,
+        )
+        for page in pages
+    ]
