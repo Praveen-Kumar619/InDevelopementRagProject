@@ -1,0 +1,3 @@
+# Versions that passed the Milestone 1 tests on Windows, Python 3.13.9.
+pymupdf==2.3
+pytest==8.4.2
