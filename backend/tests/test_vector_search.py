@@ -31,6 +31,7 @@ def _make_embedded_chunk(
     document_id: str = "doc-1",
     model_name: str = "model-a",
     model_revision: str | None = "rev-1",
+    normalized: bool = False,
 ) -> EmbeddedChunk:
     return EmbeddedChunk(
         chunk_id=chunk_id,
@@ -44,6 +45,7 @@ def _make_embedded_chunk(
         model_name=model_name,
         model_revision=model_revision,
         embedding_dimension=len(vector),
+        normalized=normalized,
     )
 
 
@@ -77,7 +79,7 @@ def test_index_rejects_zero_document_vector_and_search_rejects_zero_query():
     valid = _make_embedded_chunk("c-valid", [1.0, 0.0])
     zero = _make_embedded_chunk("c-zero", [0.0, 0.0])
 
-    with pytest.raises(ValueError, match="zero-norm"):
+    with pytest.raises(ValueError, match="zero magnitude"):
         build_vector_index([valid, zero])
 
     index = build_vector_index([valid])
@@ -126,13 +128,13 @@ def test_rejects_incompatible_model_identities_even_with_same_dimensions():
     chunk_b_same_dim = _make_embedded_chunk("c2", [0.0, 1.0], model_name="model-b", model_revision="rev-1")
     chunk_a_other_rev = _make_embedded_chunk("c3", [0.0, 1.0], model_name="model-a", model_revision="rev-2")
 
-    with pytest.raises(EmbeddingCompatibilityError, match="different models"):
+    with pytest.raises(EmbeddingCompatibilityError, match="Incompatible model"):
         build_vector_index([chunk_a, chunk_b_same_dim])
-    with pytest.raises(EmbeddingCompatibilityError, match="different model revisions"):
+    with pytest.raises(EmbeddingCompatibilityError, match="revisions"):
         build_vector_index([chunk_a, chunk_a_other_rev])
 
     index = build_vector_index([chunk_a])
-    with pytest.raises(EmbeddingCompatibilityError, match="does not match"):
+    with pytest.raises(EmbeddingCompatibilityError, match="Incompatible model"):
         search_index(
             np.array([1.0, 0.0]),
             index,
@@ -148,6 +150,51 @@ def test_rejects_incompatible_model_identities_even_with_same_dimensions():
             query_model_name="model-a",
             query_model_revision="rev-9",
         )
+    with pytest.raises(EmbeddingCompatibilityError, match="revision"):
+        search_index(
+            np.array([1.0, 0.0]),
+            index,
+            top_k=1,
+            query_model_name="model-a",
+            query_model_revision=None,
+        )
+
+
+def test_vector_index_rejects_truncated_and_bad_norm_metadata():
+    truncated_chunk = EmbeddedChunk(
+        chunk_id="c-trunc",
+        document_id="doc-1",
+        document_name="doc.pdf",
+        document_version=1,
+        tenant_id="default",
+        page_number=1,
+        text="text",
+        embedding=np.array([1.0, 0.0], dtype=np.float32),
+        model_name="model-a",
+        model_revision="rev-1",
+        embedding_dimension=2,
+        normalized=True,
+        truncated=True,
+    )
+    with pytest.raises(ValueError, match="truncated"):
+        build_vector_index([truncated_chunk])
+
+    bad_norm_chunk = EmbeddedChunk(
+        chunk_id="c-norm",
+        document_id="doc-1",
+        document_name="doc.pdf",
+        document_version=1,
+        tenant_id="default",
+        page_number=1,
+        text="text",
+        embedding=np.array([2.0, 0.0], dtype=np.float32),
+        model_name="model-a",
+        model_revision="rev-1",
+        embedding_dimension=2,
+        normalized=True,
+    )
+    with pytest.raises(ValueError, match="L2 norm"):
+        build_vector_index([bad_norm_chunk])
 
 
 def test_top_k_larger_than_collection_and_empty_collection():

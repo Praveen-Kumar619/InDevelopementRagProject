@@ -12,7 +12,10 @@ from app.embeddings.embedder import (
     DEFAULT_MODEL_NAME,
     EmbeddedChunk,
     LocalEmbedder,
+    ModelCompatibilityError,
     TokenLimitExceededError,
+    assert_models_compatible,
+    validate_embedding_vector,
 )
 from app.ingestion.chunker import DEFAULT_OVERLAP, DEFAULT_SIZE, Chunk, chunk_pages
 from app.ingestion.pdf_loader import extract_pages
@@ -41,8 +44,7 @@ EVAL_QUERIES: tuple[tuple[str, str, int], ...] = (
 )
 
 
-class EmbeddingCompatibilityError(ValueError):
-    """Raised when query and index embeddings come from incompatible model spaces."""
+EmbeddingCompatibilityError = ModelCompatibilityError
 
 
 @dataclass(frozen=True)
@@ -106,34 +108,32 @@ def build_vector_index(embedded_chunks: Sequence[EmbeddedChunk]) -> VectorIndex:
             raise EmbeddingCompatibilityError(
                 f"Chunk '{chunk.chunk_id}' is missing embedding model_name metadata."
             )
-        if chunk.model_name != model_name:
-            raise EmbeddingCompatibilityError(
-                f"Cannot mix embeddings from different models in one index: "
-                f"'{model_name}' vs '{chunk.model_name}' (chunk '{chunk.chunk_id}')."
-            )
-        if chunk.model_revision != model_revision:
-            raise EmbeddingCompatibilityError(
-                f"Cannot mix embeddings from different model revisions for '{model_name}': "
-                f"'{model_revision}' vs '{chunk.model_revision}' (chunk '{chunk.chunk_id}')."
-            )
-        vec = np.asarray(chunk.embedding, dtype=np.float32)
-        if vec.ndim != 1:
+        if chunk.truncated:
             raise ValueError(
-                f"Embedding for chunk '{chunk.chunk_id}' must be 1D, got shape {vec.shape}."
+                f"Chunk '{chunk.chunk_id}' is marked truncated=True and cannot be indexed."
             )
-        if not np.all(np.isfinite(vec)):
+        if chunk.token_count is not None and chunk.token_count < 1:
             raise ValueError(
-                f"Embedding for chunk '{chunk.chunk_id}' contains NaN or infinite values."
+                f"Chunk '{chunk.chunk_id}' has invalid token_count={chunk.token_count}."
             )
-        if chunk.embedding_dimension not in (0, vec.shape[0]):
+        assert_models_compatible(
+            model_name,
+            model_revision,
+            chunk.model_name,
+            chunk.model_revision,
+            context=f"index chunk '{chunk.chunk_id}'",
+        )
+        if chunk.normalized != normalized:
             raise EmbeddingCompatibilityError(
-                f"Chunk '{chunk.chunk_id}' reports embedding_dimension={chunk.embedding_dimension} "
-                f"but vector has length {vec.shape[0]}."
+                f"Cannot mix normalized={normalized} and normalized={chunk.normalized} "
+                f"embeddings in one index (chunk '{chunk.chunk_id}')."
             )
-        if float(np.linalg.norm(vec)) == 0.0:
-            raise ValueError(
-                f"Chunk '{chunk.chunk_id}' has a zero-norm embedding vector and cannot be indexed."
-            )
+        vec = validate_embedding_vector(
+            chunk.embedding,
+            expected_dimension=chunk.embedding_dimension or None,
+            normalized=chunk.normalized,
+            label=f"Embedding for chunk '{chunk.chunk_id}'",
+        )
         vectors.append(vec)
 
     dims = {vec.shape[0] for vec in vectors}
@@ -203,37 +203,27 @@ def _validate_compatibility(
     query_model_name: str | None,
     query_model_revision: str | None,
 ) -> np.ndarray:
-    """Ensure query vector and index belong to the same embedding space."""
-    if query_model_name is not None and query_model_name != index.model_name:
-        raise EmbeddingCompatibilityError(
-            f"Query embedding model '{query_model_name}' does not match "
-            f"index model '{index.model_name}'."
+    """Ensure query vector and index belong to the exact same embedding space."""
+    if query_model_name is not None:
+        assert_models_compatible(
+            index.model_name,
+            index.model_revision,
+            query_model_name,
+            query_model_revision,
+            context="query vs index",
         )
-    if (
-        query_model_revision is not None
-        and index.model_revision is not None
-        and query_model_revision != index.model_revision
-    ):
+    elif query_model_revision is not None and query_model_revision != index.model_revision:
         raise EmbeddingCompatibilityError(
             f"Query model revision '{query_model_revision}' does not match "
-            f"index model revision '{index.model_revision}' for '{index.model_name}'."
+            f"index model revision '{index.model_revision or 'unknown'}' for '{index.model_name}'."
         )
 
-    query = np.asarray(query_vector, dtype=np.float32)
-    if query.ndim != 1:
-        raise ValueError(f"query_vector must be 1D, got shape {query.shape}.")
-    if query.shape[0] != index.embedding_dimension:
-        raise EmbeddingCompatibilityError(
-            f"Dimension mismatch: query has {query.shape[0]} dims, "
-            f"index expects {index.embedding_dimension} dims."
-        )
-    if not np.all(np.isfinite(query)):
-        raise ValueError("query_vector contains NaN or infinite values.")
-    if float(np.linalg.norm(query)) == 0.0:
-        raise ValueError(
-            "Query embedding has zero magnitude (norm=0) and cannot be ranked meaningfully."
-        )
-    return query
+    return validate_embedding_vector(
+        query_vector,
+        expected_dimension=index.embedding_dimension,
+        normalized=index.normalized,
+        label="query_vector",
+    )
 
 
 def search_index(

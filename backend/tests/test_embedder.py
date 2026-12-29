@@ -10,8 +10,11 @@ from app.embeddings.embedder import (
     DEFAULT_MODEL_NAME,
     EmbeddingError,
     LocalEmbedder,
+    ModelCompatibilityError,
     TokenLimitExceededError,
+    assert_models_compatible,
     build_embedding_matrix,
+    validate_embedding_vector,
 )
 from app.ingestion.chunker import Chunk
 
@@ -210,6 +213,49 @@ def test_model_load_failure_is_deterministic_without_network(monkeypatch):
     embedder = LocalEmbedder(model_name="missing/model", offline_mode=True)
     with pytest.raises(EmbeddingError, match="offline mode"):
         embedder.load()
+
+
+def test_requested_revision_is_passed_to_loader_and_verified(monkeypatch):
+    captured: dict[str, object] = {}
+    expected_rev = "a" * 40
+    wrong_rev = "b" * 40
+    fake_st_module = types.SimpleNamespace()
+
+    def _load_matching(name, **kwargs):
+        captured["kwargs"] = kwargs
+        return _FakeModel(dim=4, tokenizer_path=f"/cache/snapshots/{expected_rev}")
+
+    fake_st_module.SentenceTransformer = _load_matching
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_st_module)
+
+    embedder = LocalEmbedder(
+        model_name="org/model", model_revision=expected_rev, offline_mode=True
+    )
+    assert embedder.model_revision == expected_rev
+    assert captured["kwargs"]["revision"] == expected_rev
+    assert captured["kwargs"]["local_files_only"] is True
+
+    def _load_wrong(name, **kwargs):
+        return _FakeModel(dim=4, tokenizer_path=f"/cache/snapshots/{wrong_rev}")
+
+    fake_st_module.SentenceTransformer = _load_wrong
+    bad_embedder = LocalEmbedder(
+        model_name="org/model", model_revision=expected_rev, offline_mode=True
+    )
+    with pytest.raises(EmbeddingError, match="resolved to"):
+        bad_embedder.load()
+
+
+def test_conservative_model_compatibility_and_norm_validation():
+    assert_models_compatible("m", "rev-1", "m", "rev-1")
+    with pytest.raises(ModelCompatibilityError):
+        assert_models_compatible("m", "rev-1", "m", None)
+    with pytest.raises(ModelCompatibilityError):
+        assert_models_compatible("m", None, "m", "rev-1")
+    with pytest.raises(ModelCompatibilityError):
+        assert_models_compatible("m", "rev-1", "m", "rev-2")
+    with pytest.raises(ValueError, match="L2 norm"):
+        validate_embedding_vector([2.0, 0.0], normalized=True)
 
 
 @pytest.mark.integration

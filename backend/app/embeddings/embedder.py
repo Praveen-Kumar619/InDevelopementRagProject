@@ -1,4 +1,4 @@
-"""Generate dense vector embeddings locally using Sentence Transformers."""
+"""Generate and validate dense vector embeddings locally using Sentence Transformers."""
 
 import argparse
 import os
@@ -19,6 +19,7 @@ DEFAULT_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 DEFAULT_BATCH_SIZE = 32
 UNIT_NORM_TOLERANCE = 1e-3
 _HF_SNAPSHOT_HASH_RE = re.compile(r"[/\\]snapshots[/\\]([0-9a-f]{40})(?:[/\\]|$)")
+_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class EmbeddingError(Exception):
@@ -27,6 +28,10 @@ class EmbeddingError(Exception):
 
 class TokenLimitExceededError(ValueError):
     """Raised when a query or document chunk exceeds the model's token limit."""
+
+
+class ModelCompatibilityError(ValueError):
+    """Raised when embeddings come from incompatible model names or revisions."""
 
 
 @dataclass(frozen=True)
@@ -49,26 +54,117 @@ class EmbeddedChunk:
     truncated: bool = False
 
 
+def validate_embedding_vector(
+    vector: Any,
+    *,
+    expected_dimension: int | None = None,
+    normalized: bool = True,
+    label: str = "embedding",
+) -> np.ndarray:
+    """Validate a single embedding vector for shape, finiteness, norm, and magnitude.
+
+    Shared by both in-memory `VectorIndex` and persistent `PgVectorStore`.
+    """
+    try:
+        vec = np.asarray(vector, dtype=np.float32)
+    except Exception as error:
+        raise ValueError(f"{label} could not be converted to float32 array: {error}") from error
+
+    if vec.ndim != 1:
+        raise ValueError(f"{label} must be 1D, got shape {vec.shape}.")
+    if expected_dimension is not None and vec.shape[0] != expected_dimension:
+        raise ModelCompatibilityError(
+            f"{label} has {vec.shape[0]} dimensions; expected {expected_dimension}."
+        )
+    if not np.all(np.isfinite(vec)):
+        raise ValueError(f"{label} contains NaN or infinite values.")
+
+    norm = float(np.linalg.norm(vec))
+    if norm == 0.0:
+        raise ValueError(f"{label} has zero magnitude (norm=0).")
+    if normalized and not np.isclose(norm, 1.0, atol=UNIT_NORM_TOLERANCE):
+        raise ValueError(
+            f"{label} claims normalized=True but L2 norm is {norm:.6f} "
+            f"(expected 1.0 +/- {UNIT_NORM_TOLERANCE})."
+        )
+    return vec
+
+
+def assert_models_compatible(
+    expected_name: str,
+    expected_revision: str | None,
+    actual_name: str,
+    actual_revision: str | None,
+    *,
+    context: str = "embeddings",
+) -> None:
+    """Conservative compatibility check: known revisions must match exactly.
+
+    Rejects mismatched model names, mismatched revisions, and mixing a known
+    revision with an unknown (`None`) revision.
+    """
+    if not expected_name or not expected_name.strip():
+        raise ModelCompatibilityError(f"Expected model_name is missing for {context}.")
+    if not actual_name or not actual_name.strip():
+        raise ModelCompatibilityError(f"Actual model_name is missing for {context}.")
+    if expected_name != actual_name:
+        raise ModelCompatibilityError(
+            f"Incompatible model names for {context}: '{expected_name}' vs '{actual_name}'."
+        )
+    if expected_revision != actual_revision:
+        raise ModelCompatibilityError(
+            f"Incompatible model revisions for '{expected_name}' ({context}): "
+            f"'{expected_revision or 'unknown'}' vs '{actual_revision or 'unknown'}'."
+        )
+
+
 def build_embedding_matrix(embedded_chunks: Sequence[EmbeddedChunk]) -> np.ndarray:
     """Stack embedded chunk vectors into a 2D float32 matrix of shape (N, D)."""
     if not embedded_chunks:
         raise ValueError("Cannot build an embedding matrix from an empty list.")
-    vectors: list[np.ndarray] = []
-    for chunk in embedded_chunks:
-        vec = np.asarray(chunk.embedding, dtype=np.float32)
-        if vec.ndim != 1:
-            raise ValueError(
-                f"Embedding for chunk '{chunk.chunk_id}' must be 1D, got shape {vec.shape}."
-            )
-        vectors.append(vec)
+    vectors = [
+        validate_embedding_vector(
+            chunk.embedding,
+            expected_dimension=chunk.embedding_dimension or None,
+            normalized=chunk.normalized,
+            label=f"Embedding for chunk '{chunk.chunk_id}'",
+        )
+        for chunk in embedded_chunks
+    ]
     dims = {vec.shape[0] for vec in vectors}
     if len(dims) != 1:
         raise ValueError(f"Inconsistent embedding dimensions found: {dims}")
     return np.vstack(vectors).astype(np.float32, copy=False)
 
 
-def _detect_model_revision(model: Any) -> str | None:
-    """Best-effort extraction of a cached Hugging Face snapshot revision hash."""
+def _read_local_hf_cache_revision(model_name: str) -> str | None:
+    """Resolve the cached Hugging Face commit hash without making network calls."""
+    if "/" not in model_name:
+        return None
+    hf_home = os.environ.get("HF_HOME")
+    hub_cache = os.environ.get("HF_HUB_CACHE") or (
+        os.path.join(hf_home, "hub")
+        if hf_home
+        else os.path.join(Path.home(), ".cache", "huggingface", "hub")
+    )
+    model_dir = Path(hub_cache) / f"models--{model_name.replace('/', '--')}"
+    ref_main = model_dir / "refs" / "main"
+    if ref_main.is_file():
+        candidate = ref_main.read_text(encoding="utf-8").strip()
+        if _HEX_SHA_RE.match(candidate):
+            return candidate
+    snapshots_dir = model_dir / "snapshots"
+    if snapshots_dir.is_dir():
+        hashes = sorted(
+            p.name for p in snapshots_dir.iterdir() if p.is_dir() and _HEX_SHA_RE.match(p.name)
+        )
+        if len(hashes) == 1:
+            return hashes[0]
+    return None
+
+
+def _detect_model_revision(model: Any, model_name: str) -> str | None:
+    """Resolve the actually loaded model revision hash from local metadata."""
     tokenizer = getattr(model, "tokenizer", None)
     name_or_path = getattr(tokenizer, "name_or_path", None)
     if isinstance(name_or_path, str):
@@ -79,7 +175,7 @@ def _detect_model_revision(model: Any) -> str | None:
     revision = getattr(card_data, "revision", None)
     if isinstance(revision, str) and revision.strip():
         return revision.strip()
-    return None
+    return _read_local_hf_cache_revision(model_name)
 
 
 class LocalEmbedder:
@@ -113,10 +209,12 @@ class LocalEmbedder:
             if offline_mode is None
             else offline_mode
         )
-        self._explicit_revision = (
+        self.requested_revision = (
             model_revision.strip() if model_revision and model_revision.strip() else None
         )
         self._model = model
+        self._resolved_revision: str | None = None
+        self._revision_resolved = False
 
     def load(self) -> Any:
         """Load and cache the SentenceTransformer model on first use."""
@@ -128,6 +226,8 @@ class LocalEmbedder:
             load_kwargs: dict[str, Any] = {"device": self.device}
             if self.offline_mode:
                 load_kwargs["local_files_only"] = True
+            if self.requested_revision is not None:
+                load_kwargs["revision"] = self.requested_revision
             self._model = SentenceTransformer(self.model_name, **load_kwargs)
         except Exception as error:
             if self.offline_mode:
@@ -139,6 +239,20 @@ class LocalEmbedder:
             raise EmbeddingError(
                 f"Failed to load embedding model '{self.model_name}': {error}"
             ) from error
+
+        resolved = _detect_model_revision(self._model, self.model_name)
+        if (
+            self.requested_revision is not None
+            and resolved is not None
+            and resolved != self.requested_revision
+        ):
+            self._model = None
+            raise EmbeddingError(
+                f"Requested revision '{self.requested_revision}' for '{self.model_name}', "
+                f"but loaded model resolved to '{resolved}'."
+            )
+        self._resolved_revision = resolved
+        self._revision_resolved = True
         return self._model
 
     @property
@@ -157,10 +271,15 @@ class LocalEmbedder:
 
     @property
     def model_revision(self) -> str | None:
-        """Return the model revision/snapshot hash if known."""
-        if self._explicit_revision is not None:
-            return self._explicit_revision
-        return _detect_model_revision(self.load())
+        """Return the verified loaded revision hash, or None if unresolved.
+
+        Never returns an unverified requested_revision string as proof of load.
+        """
+        if not self._revision_resolved:
+            model = self.load()
+            self._resolved_revision = _detect_model_revision(model, self.model_name)
+            self._revision_resolved = True
+        return self._resolved_revision
 
     @property
     def max_seq_length(self) -> int | None:
@@ -196,11 +315,7 @@ class LocalEmbedder:
             count = self.count_tokens(text)
             token_counts.append(count)
             if max_tokens is not None and count is not None and count > max_tokens:
-                label = (
-                    labels[idx]
-                    if labels is not None
-                    else f"{kind} at index {idx}"
-                )
+                label = labels[idx] if labels is not None else f"{kind} at index {idx}"
                 hint = (
                     "Shorten or refine your query."
                     if kind == "query"
@@ -239,13 +354,16 @@ class LocalEmbedder:
         if not np.all(np.isfinite(matrix)):
             raise EmbeddingError("Generated embeddings contain NaN or infinite values.")
 
-        if self.normalize_embeddings:
-            norms = np.linalg.norm(matrix, axis=1)
-            if not np.allclose(norms, 1.0, atol=UNIT_NORM_TOLERANCE):
-                raise EmbeddingError(
-                    f"Normalized embeddings must have unit L2 norm (tol={UNIT_NORM_TOLERANCE}); "
-                    f"got min={float(norms.min()):.6f}, max={float(norms.max()):.6f}."
+        for row_idx, row in enumerate(matrix):
+            try:
+                validate_embedding_vector(
+                    row,
+                    expected_dimension=expected_dim,
+                    normalized=self.normalize_embeddings,
+                    label=f"Embedding row {row_idx}",
                 )
+            except ValueError as error:
+                raise EmbeddingError(str(error)) from error
         return matrix
 
     def embed_batch(self, texts: Sequence[str]) -> np.ndarray:
@@ -289,7 +407,7 @@ class LocalEmbedder:
         return self.embed_text(query)
 
     def embed_chunks(self, chunks: Sequence[Chunk]) -> list[EmbeddedChunk]:
-        """Embed document chunks while preserving identity and model metadata.
+        """Embed document chunks while preserving identity and verified model metadata.
 
         Rejects any chunk exceeding `max_seq_length` so silently truncated vectors
         cannot enter the searchable index or database.
@@ -298,7 +416,10 @@ class LocalEmbedder:
             return []
 
         texts = [chunk.text for chunk in chunks]
-        labels = [f"Chunk '{chunk.chunk_id}' ({chunk.document_name} p{chunk.page_number})" for chunk in chunks]
+        labels = [
+            f"Chunk '{chunk.chunk_id}' ({chunk.document_name} p{chunk.page_number})"
+            for chunk in chunks
+        ]
         token_counts = self._check_token_limits(texts, kind="chunk", labels=labels)
         matrix = self.embed_batch(texts)
         revision = self.model_revision
@@ -332,6 +453,7 @@ def main() -> None:
     )
     parser.add_argument("folder", type=Path)
     parser.add_argument("--model", default=DEFAULT_MODEL_NAME)
+    parser.add_argument("--revision", default=None)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--overlap", type=int, default=DEFAULT_OVERLAP)
@@ -351,6 +473,7 @@ def main() -> None:
 
     embedder = LocalEmbedder(
         model_name=args.model,
+        model_revision=args.revision,
         batch_size=args.batch_size,
         offline_mode=args.offline or None,
     )
