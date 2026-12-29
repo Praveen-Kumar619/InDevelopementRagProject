@@ -44,7 +44,26 @@
     - 5/6 answerable queries **ANSWERED** with exact `[S1]` page-level citations and correct facts (`10 days`, `30 days`, `Finance head`, `15 minutes`, `5 working days`).
     - *"What is the company's maternity leave policy?"* (unsupported): **ABSTAINED** cleanly (0 citations, no hallucination).
     - *"How many vacation days do employees receive?"*: **ABSTAINED** under strict grounding because source text says *"annual leave"* (18 days) rather than *"vacation days"* (and rank-1 was *sick leave*). Clear motivation for query rewriting and hybrid search in Phases 3 & 5.
-  - **This completes Phase 1 (basic end-to-end local RAG).**
+- **Milestone 7.1 — RAG generation reliability, privacy & citation validation — complete & live-verified:**
+  - Added typed `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`) plus `truncated`, `validation_reason`, and `error` on `RAGAnswer`.
+  - Fail-closed validation rejects empty/whitespace replies, truncated outputs (`done=False` or `done_reason="length"`), uncited substantive answers, unknown citation tags (alone or mixed with valid tags), and mixed abstention+claim outputs.
+  - Replaced loose substring abstention matching with deterministic `classify_abstention()` (`"exact"`, `"mixed"`, `"none"`).
+  - Hardened `OllamaClient` to local-only loopback endpoints by default (`127.0.0.1`, `localhost`, `::1`), rejecting remote/deceptive/malformed URLs, blocking HTTP redirects, bypassing proxies in local-only mode, and mapping HTTP 404 to an actionable `ollama pull` hint. Explicit opt-in via `allow_remote=True` / `--allow-remote` / `OLLAMA_ALLOW_REMOTE=1`.
+  - Added mandatory generation-boundary tenant verification (`_validate_retrieved_tenants()`) in `answer_from_results()` so unauthorized or mixed-tenant chunks raise `TenantIsolationError` before context construction or LLM invocation.
+  - Hardened `build_context_and_citations()` with XML `<source>` delimiters, duplicate `chunk_id` skipping, empty-chunk skipping, and closing-tag neutralization.
+  - Added isolated live E2E test `test_live_pgvector_to_ollama_rag_pipeline` (PDF → embeddings → pgvector temp schema → tenant-scoped retrieval → Ollama → citation validation).
+  - **Verified test results (deduplicated, 78 unique tests):**
+    - Unit (`-m "not integration and not postgres and not ollama"`): **68 passed in 0.79s**
+    - Offline embedding (`-m integration`): **2 passed in 15.88s**
+    - PostgreSQL-only (`-m "postgres and not ollama"`): **6 passed in 12.85s**
+    - Ollama + pgvector→Ollama E2E (`-m ollama`, `OLLAMA_CPU=1`): **2 passed in 56.19s**
+  - **Re-run 7-query demo (`tenant='m61-verify'`, `llama3:latest`, `--cpu`, `top_k=2`):**
+    - 5/6 answerable correctly answered with valid `[S1]` citation references (`10 days`, `30 days`, `Finance head`, `15 minutes`, `5 working days`).
+    - 1/1 unsupported correctly abstained (maternity leave).
+    - 1/6 incorrect abstention preserved as baseline (vacation days vs. annual leave).
+    - 0 invalid model outputs, 0 unknown citations, 0 infrastructure errors.
+    - Retrieval: `21.2–38.4 ms` warm (`12238.2 ms` first call incl. model/DB init). Generation: `3.1–11.9 s` on CPU.
+  - **This completes Phase 1 with hardened local RAG reliability.**
 
 ## Planned (not yet implemented)
 - Phase 2: Advanced ingestion (DOCX, TXT, OCR, table extraction, token-aware/semantic chunking).

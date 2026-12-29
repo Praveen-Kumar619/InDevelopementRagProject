@@ -1,9 +1,11 @@
-"""Minimal zero-dependency HTTP client for a local Ollama server."""
+"""Local-first zero-dependency HTTP client for an Ollama server."""
 
+import ipaddress
 import json
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -11,10 +13,12 @@ from dataclasses import dataclass
 DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434"
 DEFAULT_OLLAMA_MODEL = "llama3:latest"
 DEFAULT_TIMEOUT_SECONDS = 120.0
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+_LOOPBACK_HOSTNAMES = frozenset({"localhost"})
 
 
 class OllamaError(Exception):
-    """Raised when the local Ollama server is unreachable or returns invalid output."""
+    """Raised when the Ollama endpoint is disallowed, unreachable, or returns invalid output."""
 
 
 @dataclass(frozen=True)
@@ -26,10 +30,64 @@ class OllamaResponse:
     total_duration_ms: float
     prompt_eval_count: int | None = None
     eval_count: int | None = None
+    done: bool = True
+    done_reason: str | None = None
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects so document excerpts can never be redirected off-host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise OllamaError(
+            f"Blocked HTTP redirect ({code}) from Ollama endpoint to prevent unintended data exposure."
+        )
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    """Return True only for genuine loopback hostnames or loopback IP addresses."""
+    lowered = hostname.lower().rstrip(".")
+    if lowered in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        return ipaddress.ip_address(lowered).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_ollama_base_url(base_url: str, *, allow_remote: bool = False) -> str:
+    """Validate and normalize an Ollama base URL with local-only enforcement by default."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("base_url must be a non-empty string.")
+    raw = base_url.strip()
+    if any(ch.isspace() for ch in raw):
+        raise OllamaError("Invalid Ollama base URL: whitespace is not allowed.")
+
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in _ALLOWED_SCHEMES:
+        raise OllamaError(
+            f"Unsupported Ollama URL scheme '{parsed.scheme or '(none)'}'. Use http or https."
+        )
+    if not parsed.hostname:
+        raise OllamaError("Invalid Ollama base URL: missing hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise OllamaError("Ollama base URL must not contain embedded credentials.")
+    if parsed.query or parsed.fragment:
+        raise OllamaError("Ollama base URL must not contain query parameters or fragments.")
+    if not allow_remote and not _is_loopback_host(parsed.hostname):
+        raise OllamaError(
+            f"Refusing non-loopback Ollama endpoint host '{parsed.hostname}' in local-only mode. "
+            "Use http://127.0.0.1:11434 or explicitly opt in with allow_remote=True / --allow-remote."
+        )
+
+    return raw.rstrip("/")
 
 
 class OllamaClient:
-    """Thin client calling local Ollama REST endpoints via Python stdlib."""
+    """Thin client calling local Ollama REST endpoints via Python stdlib.
+
+    Local-only by default: blocks non-loopback hosts, HTTP redirects, and
+    external HTTP proxies unless `allow_remote=True` is explicitly opted into.
+    """
 
     def __init__(
         self,
@@ -38,6 +96,7 @@ class OllamaClient:
         base_url: str | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         num_gpu: int | None = None,
+        allow_remote: bool | None = None,
     ) -> None:
         if not model or not model.strip():
             raise ValueError("model must be a non-empty string.")
@@ -46,34 +105,59 @@ class OllamaClient:
         if num_gpu is not None and num_gpu < 0:
             raise ValueError("num_gpu must be >= 0.")
 
+        resolved_allow_remote = (
+            os.environ.get("OLLAMA_ALLOW_REMOTE", "").strip() == "1"
+            if allow_remote is None
+            else allow_remote
+        )
         resolved_url = (
             base_url
             if base_url is not None
             else os.environ.get("OLLAMA_BASE_URL", DEFAULT_OLLAMA_BASE_URL)
         )
-        if not resolved_url or not resolved_url.strip():
-            raise ValueError("base_url must be a non-empty string.")
 
         self.model = model.strip()
-        self.base_url = resolved_url.strip().rstrip("/")
+        self.allow_remote = resolved_allow_remote
+        self.base_url = validate_ollama_base_url(
+            resolved_url, allow_remote=self.allow_remote
+        )
         self.timeout_seconds = timeout_seconds
         self.num_gpu = num_gpu
 
+    def _open(self, req: urllib.request.Request):
+        """Open a request with redirects blocked and proxies bypassed in local-only mode."""
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
+        if not self.allow_remote:
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        return opener.open(req, timeout=self.timeout_seconds)
+
     def list_models(self) -> list[str]:
-        """Return model names currently available in the local Ollama server."""
+        """Return model names currently available in the Ollama server."""
         url = f"{self.base_url}/api/tags"
         req = urllib.request.Request(url, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with self._open(req) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
+        except OllamaError:
+            raise
+        except urllib.error.HTTPError as error:
+            raise OllamaError(
+                f"Ollama HTTP {error.code} while listing models at {self.base_url}."
+            ) from error
         except urllib.error.URLError as error:
             raise OllamaError(
-                f"Cannot reach local Ollama server at {self.base_url}: {error}. "
-                "Start Ollama locally and retry."
+                f"Cannot reach Ollama server at {self.base_url}: {error.reason}."
+            ) from error
+        except TimeoutError as error:
+            raise OllamaError(
+                f"Ollama /api/tags request timed out after {self.timeout_seconds}s."
             ) from error
         except json.JSONDecodeError as error:
             raise OllamaError(f"Ollama returned invalid JSON from /api/tags: {error}") from error
 
+        if not isinstance(payload, dict):
+            raise OllamaError("Unexpected /api/tags response format from Ollama.")
         models = payload.get("models")
         if not isinstance(models, list):
             raise OllamaError("Unexpected /api/tags response format from Ollama.")
@@ -84,7 +168,7 @@ class OllamaClient:
         ]
 
     def is_available(self) -> bool:
-        """Return True if the local Ollama server responds to /api/tags."""
+        """Return True if the configured Ollama server responds to /api/tags."""
         try:
             self.list_models()
             return True
@@ -98,7 +182,7 @@ class OllamaClient:
         temperature: float = 0.0,
         num_predict: int = 512,
     ) -> OllamaResponse:
-        """Send a non-streaming chat request to local Ollama `/api/chat`."""
+        """Send a non-streaming chat request to Ollama `/api/chat`."""
         if not messages:
             raise ValueError("messages must not be empty.")
         if temperature < 0.0:
@@ -131,16 +215,22 @@ class OllamaClient:
 
         start = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            with self._open(req) as resp:
                 raw_bytes = resp.read()
+        except OllamaError:
+            raise
         except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace").strip()
+            if error.code == 404:
+                raise OllamaError(
+                    f"Ollama model '{self.model}' is not installed (HTTP 404). "
+                    f"Pull it locally with: ollama pull {self.model}"
+                ) from error
             raise OllamaError(
-                f"Ollama HTTP {error.code} for model '{self.model}': {detail or error.reason}"
+                f"Ollama HTTP {error.code} for model '{self.model}': {error.reason}."
             ) from error
         except urllib.error.URLError as error:
             raise OllamaError(
-                f"Cannot reach local Ollama server at {self.base_url}: {error}. "
+                f"Cannot reach Ollama server at {self.base_url}: {error.reason}. "
                 "Start Ollama locally and retry."
             ) from error
         except TimeoutError as error:
@@ -156,8 +246,8 @@ class OllamaClient:
 
         if not isinstance(payload, dict):
             raise OllamaError("Ollama returned a non-object JSON payload.")
-        if "error" in payload and payload["error"]:
-            raise OllamaError(f"Ollama error: {payload['error']}")
+        if payload.get("error"):
+            raise OllamaError(f"Ollama returned an error for model '{self.model}': {payload['error']}")
 
         message = payload.get("message")
         content = message.get("content") if isinstance(message, dict) else None
@@ -166,11 +256,14 @@ class OllamaClient:
 
         prompt_count = payload.get("prompt_eval_count")
         eval_count = payload.get("eval_count")
+        done = payload.get("done", True)
+        done_reason = payload.get("done_reason")
         return OllamaResponse(
             text=content.strip(),
             model=str(payload.get("model", self.model)),
             total_duration_ms=elapsed_ms,
             prompt_eval_count=int(prompt_count) if isinstance(prompt_count, int) else None,
             eval_count=int(eval_count) if isinstance(eval_count, int) else None,
+            done=bool(done) if isinstance(done, bool) else True,
+            done_reason=str(done_reason) if isinstance(done_reason, str) else None,
         )
-

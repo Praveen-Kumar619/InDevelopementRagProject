@@ -3,14 +3,14 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1 complete — Milestones 1–7):**
+**Implemented and verified (Phase 1 complete — Milestones 1–7.1):**
 - Page-level PDF text extraction with collision-free document identity (`document_id`, SHA-256 `content_hash`, version, tenant)
 - Text cleaning with conservative compound/acronym hyphen preservation and `raw_text` retention
 - Overlapping word-boundary chunking with page-level isolation and collision-free chunk IDs
 - Local CPU embedding generation with `sentence-transformers/all-MiniLM-L6-v2` (384 dims), strict shape/norm validation, token-limit rejection, verified model revision pinning, and `--offline` cache mode
 - Manual vectorized NumPy cosine similarity search with immutable read-only `VectorIndex` (no duplicate chunk IDs), conservative revision compatibility checks, zero-vector rejection, truncated `MRR@K` metrics, and single-query / interactive CLI modes
 - Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
-- End-to-end basic local RAG generation with Ollama (`backend/app/generation/`: zero-dependency HTTP client, bounded context construction, strict grounding prompt, inline `[S1]`/`[S2]` page-level citation extraction, unknown-citation flagging, and explicit abstention when evidence is missing)
+- End-to-end basic local RAG generation with Ollama (`backend/app/generation/`): loopback-only endpoint enforcement (blocks remote hosts, redirects, and proxies by default), defense-in-depth generation-boundary tenant checks, XML-delimited `<source>` context builder (dedupes chunk IDs, skips empty chunks, honors char budget), strict `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`), rejection of empty/uncited/unknown-citation/mixed-abstention/truncated outputs, standardized abstention, and full citation metadata. *(Note: valid `[S#]` references verify reference integrity only, not automated semantic faithfulness.)*
 
 **Not yet implemented:** Advanced ingestion (DOCX, TXT, OCR, tables), BM25/hybrid/RRF/reranking, LangChain, LangGraph, full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
 
@@ -68,14 +68,16 @@ Requires a running local Ollama server (tested with `ollama 0.40.26` and `llama3
 
 Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
 
-## Run Tests
+## Run Tests (deduplicated marker groups)
     cd backend
-    python -m pytest -v -m "not integration and not postgres and not ollama"   # 66 unit tests (~1s)
+    python -m pytest -v -m "not integration and not postgres and not ollama"   # 68 unit tests (<1s)
     $env:HF_HUB_OFFLINE = "1"
     python -m pytest -v -m integration                                         # 2 real offline embedding tests
-    python -m pytest -v -m postgres                                            # 6 isolated temp-schema PostgreSQL tests
+    python -m pytest -v -m "postgres and not ollama"                           # 6 isolated PostgreSQL-only tests
     $env:OLLAMA_CPU = "1"
-    python -m pytest -v -m ollama                                              # 1 live local Ollama RAG test
+    python -m pytest -v -m ollama                                              # 2 live Ollama tests (incl. pgvector->Ollama E2E)
+
+*(Total unique tests: **78** — using `postgres and not ollama` avoids double-counting the combined E2E test.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

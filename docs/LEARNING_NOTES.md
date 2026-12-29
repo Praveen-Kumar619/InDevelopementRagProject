@@ -137,3 +137,27 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   `llama3:latest` abstained because our prompt forbade extrapolation and the policy literally
   reads *"annual leave"* (plus sick leave ranked #1). That trade-off is *safe* (preferring
   abstention over hallucination) and motivates query rewriting and hybrid search later.
+
+## Generation Reliability, Privacy & Validation (Milestone 7.1)
+- **Citation validity != factual faithfulness:** Checking that `[S1]` exists in the prompt only
+  proves the reference *points to a real chunk*. An LLM can still write *"Employees receive 99
+  days [S1]"* when `[S1]` says `18 days`. True faithfulness verification requires NLI,
+  claim-level LLM judges, or RAGAS (planned for Phases 7–8).
+- **Fail-closed response validation:** In enterprise RAG, returning an empty answer, an uncited
+  claim, or a hallucinated `[S9]` tag as "answered" erodes trust. Rejecting malformed outputs
+  explicitly as `INVALID_OUTPUT` is safer than silently stripping bad tags.
+- **Abstention vs. invalid output vs. infrastructure failure:**
+  - `INSUFFICIENT_EVIDENCE` = the model cleanly said the documents lack the answer.
+  - `INVALID_OUTPUT` = the model returned empty, truncated, uncited, or contradictory text.
+  - `LLM_ERROR` = Ollama crashed, timed out, or wasn't running.
+  Treating a crashed server as "not in the documents" would mislead users.
+- **Local-only inference & redirect/proxy protection:** Even if a URL starts with `localhost`,
+  deceptive hostnames (`localhost.evil.com`), HTTP redirects, or `HTTP_PROXY` settings can leak
+  document excerpts off-host. Strict URL parsing + blocking redirects + bypassing proxies in
+  local mode keeps private data on your machine.
+- **Defense in depth:** Even though `PgVectorStore` filters by `tenant_id`, re-checking every
+  chunk's `tenant_id` right before building the LLM prompt guarantees a future bug in a
+  retriever can never leak Tenant B's data to Tenant A's prompt.
+- **Prompt-injection limits:** Wrapping excerpts in `<source>` tags and telling the model to
+  treat them as untrusted data helps reduce accidents, but prompt instructions alone cannot
+  *guarantee* immunity against adversarial prompt injection.

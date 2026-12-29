@@ -101,3 +101,22 @@
     `extract_citations()` surfaces any hallucinated tag (`unknown_citations`). When retrieval is
     empty, `answer_from_results()` abstains immediately without invoking the LLM; when the LLM
     abstains, returned citations are cleared so unrelated pages are never cited.
+29. **Fail-closed `AnswerStatus` & deterministic abstention parsing (Milestone 7.1):**
+    Distinguishes `ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, and `LLM_ERROR`.
+    Empty/whitespace, truncated (`done=False` / `done_reason="length"`), uncited, unknown-citation
+    (even mixed with valid tags), and mixed-abstention outputs are rejected as `INVALID_OUTPUT`.
+    Valid `[S#]` syntax is explicitly documented as reference integrity only—not semantic proof
+    of factual faithfulness.
+30. **Local-only Ollama privacy guards (Milestone 7.1):**
+    `validate_ollama_base_url()` permits only loopback hosts (`127.0.0.1`, `localhost`, `::1`)
+    by default, rejecting remote/deceptive/credentialed URLs. Requests disable HTTP redirects
+    (`_NoRedirectHandler`) and bypass system proxies (`ProxyHandler({})`) in local-only mode so
+    document excerpts cannot silently leave the host. Remote endpoints require explicit opt-in.
+31. **Defense-in-depth tenant validation at generation boundary (Milestone 7.1):**
+    `answer_from_results()` requires `tenant_id` and validates every retrieved `SearchResult`
+    before constructing context or invoking the LLM, failing closed with `TenantIsolationError`.
+    Complements storage-level scoping without claiming full auth/RBAC/RLS.
+32. **Delimited `<source>` blocks & tag neutralization (Milestone 7.1):**
+    Context chunks are wrapped in `<source id="S#" document="..." page="...">...</source>`,
+    deduplicated by `chunk_id`, and sanitized against embedded `</source>` tags. This reduces
+    accidental delimiter confusion but does not eliminate prompt injection.
