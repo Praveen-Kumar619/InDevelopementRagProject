@@ -49,6 +49,8 @@ CREATE TABLE IF NOT EXISTS document_pages (
     page_number INTEGER NOT NULL CHECK (page_number >= 1),
     raw_text TEXT NOT NULL,
     cleaned_text TEXT NOT NULL,
+    text_source TEXT NOT NULL DEFAULT 'extracted'
+        CHECK (text_source IN ('extracted', 'reconstructed_legacy_chunks')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, document_id, document_version, page_number),
     FOREIGN KEY (tenant_id, document_id, document_version)

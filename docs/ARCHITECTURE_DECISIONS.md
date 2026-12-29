@@ -64,4 +64,30 @@
     (HNSW / IVFFlat) are deferred until Phase 8 recall-vs-latency benchmarking on larger corpora.
 20. **Driver & adapter (`psycopg[binary]==3.3.11` + `pgvector==0.5.1`):** Chosen for native
     Python 3.13.5 wheels, parameterized queries, clean transaction handling, and zero-cost local
-    deployment via `docker-compose.yml` (`pgvector/pgvector:pg17`).
+    deployment via `docker-compose.yml`.
+21. **Localhost-only, digest-pinned container & required env vars (Milestone 6.1):**
+    `docker-compose.yml` binds PostgreSQL strictly to `127.0.0.1`, pins the image by SHA-256
+    digest (`sha256:5b07d56d9dff59b4dcfa6bb385f1870c9c4a2f30389bab4444e8d361e0739061`), and uses
+    `${VAR:?...}` so no insecure fallback passwords exist in source control.
+22. **Atomic ingestion, plain chunk inserts & complete page sets (Milestone 6.1):**
+    `ingest_document()` validates all pages (`1..total_pages`, blank pages allowed), chunks,
+    and metadata consistency before opening a single `with conn.transaction():` block. Plain
+    `INSERT INTO chunks` (no silent `ON CONFLICT DO UPDATE`) prevents same-tenant or cross-tenant
+    `chunk_id` collisions from clobbering existing data (`ChunkConflictError`).
+23. **Tenant-aware composite keys & idempotent deduplication (Milestone 6.1):**
+    `documents` uses PK `(tenant_id, document_id, document_version)`; `document_pages` and
+    `chunks` enforce composite tenant-aware foreign keys. `uq_documents_tenant_content_config`
+    prevents duplicate indexing for the same tenant, content hash, model/revision, and chunking
+    config while keeping cross-tenant identical files completely independent.
+24. **Explicit page-text provenance (`text_source`) & versioned migrations (Milestone 6.1):**
+    `document_pages.text_source` distinguishes `'extracted'` pages from
+    `'reconstructed_legacy_chunks'` backfilled during legacy upgrades. `migrations.py` tracks
+    versions in `schema_migrations`, runs transactionally, and refuses destructive cleanup when
+    conflicts exist.
+25. **Conservative verified model revision policy (Milestone 6.1):**
+    `LocalEmbedder` passes `revision=` to `SentenceTransformer` and verifies the loaded snapshot
+    hash. `assert_models_compatible()` and `PgVectorStore` reject unknown (`None`) or mismatched
+    revisions so legacy or unverified embeddings are never silently mixed.
+26. **Isolated temporary-schema DB testing (Milestone 6.1):**
+    Each `@pytest.mark.postgres` test creates and drops its own `rag_test_<id>` schema inside
+    `TEST_DATABASE_URL`, keeping development tables in `public` clean and tests repeatable.

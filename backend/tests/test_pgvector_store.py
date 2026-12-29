@@ -12,8 +12,9 @@ from app.ingestion.chunker import chunk_pages
 from app.ingestion.pdf_loader import PageRecord, compute_file_hash, extract_pages
 from app.ingestion.text_cleaner import clean_pages
 from app.retrieval.vector_search import EmbeddingCompatibilityError, build_vector_index
-from app.storage.migrations import apply_migrations, inspect_database
+from app.storage.migrations import MigrationError, apply_migrations, inspect_database
 from app.storage.pgvector_store import (
+    ChunkConflictError,
     DocumentMetadata,
     PgVectorStore,
     StorageError,
@@ -82,6 +83,7 @@ def _chunk(
     chunk_id: str,
     vec: np.ndarray | None = None,
     *,
+    document_name: str = "hr_leave_policy.pdf",
     model_name: str = DEFAULT_MODEL_NAME,
     model_revision: str | None = "rev-1",
     dim: int = 384,
@@ -98,7 +100,7 @@ def _chunk(
     return EmbeddedChunk(
         chunk_id=chunk_id,
         document_id=document_id,
-        document_name="hr_leave_policy.pdf",
+        document_name=document_name,
         document_version=1,
         tenant_id=tenant_id,
         page_number=page_number,
@@ -186,7 +188,7 @@ def test_ingest_document_rejects_duplicates_mixed_models_and_cross_tenant_before
         store.ingest_document(
             doc, pages, [_chunk("c1", model_name="m-a"), _chunk("c2", model_name="m-b")]
         )
-    with pytest.raises(EmbeddingCompatibilityError, match="revisions"):
+    with pytest.raises(EmbeddingCompatibilityError, match="revision"):
         store.ingest_document(
             doc,
             pages,
@@ -222,7 +224,7 @@ def test_ingest_pdf_skips_embedding_when_compatible_document_exists(tmp_path):
     assert result.chunk_count == 2
 
 
-def test_search_similar_requires_tenant_and_uses_conservative_revision_filter():
+def test_search_similar_requires_tenant_and_verified_revision():
     rows = [("c1", "doc-1", "hr_leave_policy.pdf", 1, "tenant-a", 1, "18 days annual leave", 0.72)]
     conn = _FakeConnection(rows=rows)
     store = PgVectorStore(conn)
@@ -231,6 +233,10 @@ def test_search_similar_requires_tenant_and_uses_conservative_revision_filter():
     with pytest.raises(TenantIsolationError):
         store.search_similar(
             query_vec, tenant_id="", model_name=DEFAULT_MODEL_NAME, model_revision="rev-1"
+        )
+    with pytest.raises(EmbeddingCompatibilityError, match="verified model_revision"):
+        store.search_similar(
+            query_vec, tenant_id="tenant-a", model_name=DEFAULT_MODEL_NAME, model_revision=None
         )
 
     results = store.search_similar(
@@ -246,10 +252,76 @@ def test_search_similar_requires_tenant_and_uses_conservative_revision_filter():
     sql, params = conn.cursor_obj.executed[0]
     assert "tenant_id = %s" in sql
     assert "model_name = %s" in sql
-    assert "model_revision IS NOT DISTINCT FROM %s" in sql
+    assert "model_revision = %s" in sql
     assert "truncated = FALSE" in sql
     assert params[1] == "tenant-a"
     assert params[3] == "rev-1"
+
+
+def test_ingest_document_rejects_contradictory_metadata_and_incomplete_pages():
+    conn = _FakeConnection()
+    store = PgVectorStore(conn)
+    doc = DocumentMetadata(
+        document_id="11111111-1111-1111-1111-111111111111",
+        document_version=1,
+        tenant_id="tenant-a",
+        document_name="hr_leave_policy.pdf",
+        content_hash="abc123",
+        total_pages=2,
+        model_name=DEFAULT_MODEL_NAME,
+        model_revision="rev-1",
+    )
+    p1 = PageRecord(
+        "hr_leave_policy.pdf",
+        1,
+        2,
+        "page 1",
+        document_id=doc.document_id,
+        content_hash=doc.content_hash,
+        tenant_id="tenant-a",
+        raw_text="page 1",
+    )
+    p2_bad_name = PageRecord(
+        "other.pdf",
+        2,
+        2,
+        "page 2",
+        document_id=doc.document_id,
+        content_hash=doc.content_hash,
+        tenant_id="tenant-a",
+        raw_text="page 2",
+    )
+    p2_good = PageRecord(
+        "hr_leave_policy.pdf",
+        2,
+        2,
+        "",  # blank page is valid
+        document_id=doc.document_id,
+        content_hash=doc.content_hash,
+        tenant_id="tenant-a",
+        raw_text="",
+    )
+
+    with pytest.raises(ValueError, match="Incomplete page set"):
+        store.ingest_document(doc, [p1], [_chunk("c1")])
+    with pytest.raises(ValueError, match="document_name"):
+        store.ingest_document(doc, [p1, p2_bad_name], [_chunk("c1")])
+    with pytest.raises(EmbeddingCompatibilityError, match="revisions"):
+        store.ingest_document(doc, [p1, p2_good], [_chunk("c1", model_revision="rev-2")])
+    with pytest.raises(ValueError, match="chunk_overlap"):
+        bad_doc = DocumentMetadata(
+            document_id=doc.document_id,
+            document_version=1,
+            tenant_id="tenant-a",
+            document_name="hr_leave_policy.pdf",
+            content_hash="abc123",
+            total_pages=2,
+            chunk_size=100,
+            chunk_overlap=100,
+        )
+        store.ingest_document(bad_doc, [p1, p2_good], [])
+
+    assert conn.cursor_obj.executed == []
 
 
 def test_compare_retrieval_reports_parity_and_score_diff():
@@ -387,8 +459,16 @@ def test_live_cross_tenant_fk_rejection_and_atomic_rollback(isolated_pg_store):
     page = PageRecord(
         "policy.pdf", 1, 1, "cleaned", document_id=doc_id, content_hash="hash-atomic-1", tenant_id="tenant-a", raw_text="raw"
     )
-    good_chunk = _chunk("atomic:v1:p1:c1", document_id=doc_id, tenant_id="tenant-a")
-    bad_chunk = _chunk("atomic:v1:p1:c2", document_id=doc_id, tenant_id="tenant-a", page_number=99)
+    good_chunk = _chunk(
+        "atomic:v1:p1:c1", document_id=doc_id, document_name="policy.pdf", tenant_id="tenant-a"
+    )
+    bad_chunk = _chunk(
+        "atomic:v1:p1:c2",
+        document_id=doc_id,
+        document_name="policy.pdf",
+        tenant_id="tenant-a",
+        page_number=99,
+    )
 
     # Atomic rollback: chunk references missing page 99 -> whole document must roll back.
     with pytest.raises(ValueError, match="missing page"):
@@ -471,3 +551,176 @@ def test_live_numpy_vs_pgvector_parity_and_truncated_db_check(isolated_pg_store)
                 """,
                 ("db-trunc-test", "parity-tenant", doc_id, 1, "hr.pdf", 1, "t", embedder.model_name, embedder.model_revision, 384, True, True, vec_lit),
             )
+
+
+@pytest.mark.postgres
+def test_live_same_tenant_chunk_id_collision_is_rejected(isolated_pg_store):
+    _, store = isolated_pg_store
+    doc1_id = str(uuid.uuid4())
+    doc2_id = str(uuid.uuid4())
+    doc1 = DocumentMetadata(
+        document_id=doc1_id,
+        document_version=1,
+        tenant_id="tenant-a",
+        document_name="doc1.pdf",
+        content_hash="hash-doc-1",
+        total_pages=1,
+        model_name=DEFAULT_MODEL_NAME,
+        model_revision="rev-1",
+    )
+    page1 = PageRecord(
+        "doc1.pdf", 1, 1, "doc 1 text", document_id=doc1_id, content_hash="hash-doc-1", tenant_id="tenant-a", raw_text="doc 1 text"
+    )
+    chunk1 = _chunk("shared-chunk-id", document_id=doc1_id, document_name="doc1.pdf", tenant_id="tenant-a")
+    assert store.ingest_document(doc1, [page1], [chunk1]).status == "indexed"
+
+    # A second different document under the SAME tenant reusing "shared-chunk-id" must fail.
+    doc2 = DocumentMetadata(
+        document_id=doc2_id,
+        document_version=1,
+        tenant_id="tenant-a",
+        document_name="doc2.pdf",
+        content_hash="hash-doc-2",
+        total_pages=1,
+        model_name=DEFAULT_MODEL_NAME,
+        model_revision="rev-1",
+    )
+    page2 = PageRecord(
+        "doc2.pdf", 1, 1, "doc 2 text", document_id=doc2_id, content_hash="hash-doc-2", tenant_id="tenant-a", raw_text="doc 2 text"
+    )
+    chunk2 = _chunk("shared-chunk-id", document_id=doc2_id, document_name="doc2.pdf", tenant_id="tenant-a")
+    with pytest.raises(ChunkConflictError, match="collision"):
+        store.ingest_document(doc2, [page2], [chunk2])
+
+    # Original document/chunk remain intact and doc2 was rolled back cleanly.
+    assert store.count_documents(tenant_id="tenant-a") == 1
+    assert store.count_chunks(tenant_id="tenant-a") == 1
+
+
+@pytest.mark.postgres
+def test_live_legacy_milestone_6_migration_and_provenance():
+    db_url = os.environ.get("TEST_DATABASE_URL")
+    if not db_url:
+        pytest.skip("TEST_DATABASE_URL not set; skipping live PostgreSQL test.")
+
+    schema_name = f"rag_legacy_{uuid.uuid4().hex[:12]}"
+    conn = connect_pgvector(db_url)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA "{schema_name}";')
+            cur.execute(f'SET search_path TO "{schema_name}", public;')
+            # Representative Milestone 6 schema (no document_pages, no text_source).
+            cur.execute(
+                """
+                CREATE TABLE documents (
+                    document_id UUID NOT NULL,
+                    document_version INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    document_name TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (document_id, document_version)
+                );
+                CREATE TABLE chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    document_id UUID NOT NULL,
+                    document_version INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    document_name TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    model_revision TEXT,
+                    embedding_dimension INTEGER NOT NULL,
+                    normalized BOOLEAN NOT NULL DEFAULT TRUE,
+                    token_count INTEGER,
+                    embedding vector(384) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    FOREIGN KEY (document_id, document_version)
+                        REFERENCES documents (document_id, document_version)
+                        ON DELETE CASCADE
+                );
+                """
+            )
+            doc_id = str(uuid.uuid4())
+            vec_lit = "[" + ",".join(["0.05"] * 384) + "]"
+            cur.execute(
+                "INSERT INTO documents (document_id, document_version, tenant_id, document_name, content_hash, total_pages) "
+                "VALUES (%s, 1, 'legacy-tenant', 'old.pdf', 'old-hash', 1);",
+                (doc_id,),
+            )
+            cur.execute(
+                "INSERT INTO chunks (chunk_id, document_id, document_version, tenant_id, document_name, page_number, text, model_name, model_revision, embedding_dimension, normalized, embedding) "
+                "VALUES ('old:c1', %s, 1, 'legacy-tenant', 'old.pdf', 1, 'legacy text', %s, NULL, 384, TRUE, %s::vector);",
+                (doc_id, DEFAULT_MODEL_NAME, vec_lit),
+            )
+
+        assert apply_migrations(conn, dry_run=True) == [
+            "002_milestone_6_1_integrity",
+            "003_milestone_6_1_provenance",
+        ]
+        applied = apply_migrations(conn, dry_run=False)
+        assert applied == [
+            "002_milestone_6_1_integrity",
+            "003_milestone_6_1_provenance",
+        ]
+        # Second apply is a no-op.
+        assert apply_migrations(conn, dry_run=False) == []
+
+        with conn.cursor() as cur:
+            cur.execute("SELECT text_source FROM document_pages WHERE tenant_id = 'legacy-tenant';")
+            assert cur.fetchone()[0] == "reconstructed_legacy_chunks"
+            cur.execute("SELECT COUNT(*) FROM chunks WHERE tenant_id = 'legacy-tenant';")
+            assert int(cur.fetchone()[0]) == 1
+
+        # Verify rollback when migration sees duplicate documents under same tenant+hash+config.
+        dup_schema = f"rag_dup_{uuid.uuid4().hex[:12]}"
+        with conn.cursor() as cur:
+            cur.execute(f'CREATE SCHEMA "{dup_schema}";')
+            cur.execute(f'SET search_path TO "{dup_schema}", public;')
+            cur.execute(
+                """
+                CREATE TABLE documents (
+                    document_id UUID NOT NULL,
+                    document_version INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    document_name TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    PRIMARY KEY (document_id, document_version)
+                );
+                CREATE TABLE chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    document_id UUID NOT NULL,
+                    document_version INTEGER NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    document_name TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    text TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    model_revision TEXT,
+                    embedding_dimension INTEGER NOT NULL,
+                    normalized BOOLEAN NOT NULL DEFAULT TRUE,
+                    token_count INTEGER,
+                    embedding vector(384) NOT NULL,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute(
+                "INSERT INTO documents (document_id, document_version, tenant_id, document_name, content_hash, total_pages) "
+                "VALUES (%s, 1, 't', 'a.pdf', 'same-hash', 1), (%s, 1, 't', 'b.pdf', 'same-hash', 1);",
+                (str(uuid.uuid4()), str(uuid.uuid4())),
+            )
+        with pytest.raises(MigrationError, match="duplicate"):
+            apply_migrations(conn, dry_run=False)
+        report = inspect_database(conn)
+        assert "document_pages" not in report.tables
+        with conn.cursor() as cur:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{dup_schema}" CASCADE;')
+    finally:
+        with conn.cursor() as cur:
+            cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE;')
+        conn.close()

@@ -98,10 +98,10 @@ def assert_models_compatible(
     *,
     context: str = "embeddings",
 ) -> None:
-    """Conservative compatibility check: known revisions must match exactly.
+    """Conservative compatibility check: known immutable revisions must match.
 
-    Rejects mismatched model names, mismatched revisions, and mixing a known
-    revision with an unknown (`None`) revision.
+    Rejects mismatched model names, mismatched revisions, and unknown (`None`)
+    revisions so unverified embeddings are never silently assumed compatible.
     """
     if not expected_name or not expected_name.strip():
         raise ModelCompatibilityError(f"Expected model_name is missing for {context}.")
@@ -111,10 +111,20 @@ def assert_models_compatible(
         raise ModelCompatibilityError(
             f"Incompatible model names for {context}: '{expected_name}' vs '{actual_name}'."
         )
+    if expected_revision is None or not expected_revision.strip():
+        raise ModelCompatibilityError(
+            f"Unverified model revision (unknown) for '{expected_name}' ({context}). "
+            "Provide or resolve a verified model revision hash before mixing embeddings."
+        )
+    if actual_revision is None or not actual_revision.strip():
+        raise ModelCompatibilityError(
+            f"Unverified model revision (unknown) for '{actual_name}' ({context}). "
+            "Provide or resolve a verified model revision hash before mixing embeddings."
+        )
     if expected_revision != actual_revision:
         raise ModelCompatibilityError(
             f"Incompatible model revisions for '{expected_name}' ({context}): "
-            f"'{expected_revision or 'unknown'}' vs '{actual_revision or 'unknown'}'."
+            f"'{expected_revision}' vs '{actual_revision}'."
         )
 
 

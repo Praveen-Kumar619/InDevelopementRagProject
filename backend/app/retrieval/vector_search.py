@@ -81,11 +81,20 @@ class VectorIndex:
     def __post_init__(self) -> None:
         if len(self.chunks) != len(self.chunk_ids) or len(self.chunks) != self.matrix.shape[0]:
             raise ValueError("VectorIndex chunks, chunk_ids, and matrix rows must stay aligned.")
+        if tuple(chunk.chunk_id for chunk in self.chunks) != self.chunk_ids:
+            raise ValueError("VectorIndex chunk_ids must match chunks ordering exactly.")
+        if len(set(self.chunk_ids)) != len(self.chunk_ids):
+            raise ValueError("VectorIndex does not allow duplicate chunk_ids.")
         if self.matrix.ndim != 2 or self.matrix.shape[1] != self.embedding_dimension:
             raise ValueError(
                 f"VectorIndex matrix shape {self.matrix.shape} does not match "
                 f"embedding_dimension={self.embedding_dimension}."
             )
+        # Always guarantee the stored matrix cannot be mutated externally.
+        if self.matrix.flags.writeable:
+            frozen = np.array(self.matrix, dtype=np.float32, copy=True)
+            frozen.flags.writeable = False
+            object.__setattr__(self, "matrix", frozen)
 
 
 def build_vector_index(embedded_chunks: Sequence[EmbeddedChunk]) -> VectorIndex:

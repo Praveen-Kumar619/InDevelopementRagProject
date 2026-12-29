@@ -11,6 +11,7 @@ from app.ingestion.pdf_loader import extract_pages
 from app.ingestion.text_cleaner import clean_pages
 from app.retrieval.vector_search import (
     EmbeddingCompatibilityError,
+    VectorIndex,
     build_vector_index,
     compute_ranking_metrics,
     cosine_similarities,
@@ -211,6 +212,27 @@ def test_tie_breaking_is_deterministic_and_duplicates_kept():
     ]
     results = search_by_vector(np.array([1.0, 0.0]), chunks, top_k=3)
     assert [r.chunk_id for r in results] == ["c-a", "c-a-dup", "c-b"]
+
+
+def test_vector_index_rejects_duplicate_chunk_ids_and_freezes_matrix():
+    c1 = _make_embedded_chunk("dup-id", [1.0, 0.0])
+    c2 = _make_embedded_chunk("dup-id", [0.0, 1.0])
+    with pytest.raises(ValueError, match="duplicate chunk_ids"):
+        build_vector_index([c1, c2])
+
+    mutable = np.array([[1.0, 0.0]], dtype=np.float32)
+    direct = VectorIndex(
+        chunks=(c1,),
+        chunk_ids=("dup-id",),
+        matrix=mutable,
+        model_name="model-a",
+        embedding_dimension=2,
+        model_revision="rev-1",
+        normalized=False,
+    )
+    assert direct.matrix.flags.writeable is False
+    mutable[0, 0] = 42.0
+    assert direct.matrix[0, 0] == 1.0
 
 
 def test_invalid_top_k_dimension_mismatch_and_non_finite_values_raise():

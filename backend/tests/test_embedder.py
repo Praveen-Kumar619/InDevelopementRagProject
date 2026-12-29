@@ -253,6 +253,8 @@ def test_conservative_model_compatibility_and_norm_validation():
     with pytest.raises(ModelCompatibilityError):
         assert_models_compatible("m", None, "m", "rev-1")
     with pytest.raises(ModelCompatibilityError):
+        assert_models_compatible("m", None, "m", None)
+    with pytest.raises(ModelCompatibilityError):
         assert_models_compatible("m", "rev-1", "m", "rev-2")
     with pytest.raises(ValueError, match="L2 norm"):
         validate_embedding_vector([2.0, 0.0], normalized=True)

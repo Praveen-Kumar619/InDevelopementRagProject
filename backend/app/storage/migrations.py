@@ -52,6 +52,24 @@ def _table_columns(cur: Any, table_name: str) -> set[str]:
     return {row[0] for row in cur.fetchall()}
 
 
+def _count_cross_tenant_or_orphan_chunks(cur: Any) -> int:
+    """Count chunks whose (tenant_id, document_id, document_version) has no parent row."""
+    cur.execute(
+        """
+        SELECT COUNT(*)
+        FROM chunks c
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM documents d
+            WHERE d.tenant_id = c.tenant_id
+              AND d.document_id = c.document_id
+              AND d.document_version = c.document_version
+        );
+        """
+    )
+    return int(cur.fetchone()[0])
+
+
 def inspect_database(conn: Any) -> InspectionReport:
     """Inspect existing tables, row counts, duplicates, and integrity issues."""
     with conn.transaction():
@@ -94,17 +112,7 @@ def inspect_database(conn: Any) -> InspectionReport:
                 cur.execute("SELECT COUNT(*) FROM chunks WHERE model_revision IS NULL;")
                 null_rev = int(cur.fetchone()[0])
                 if "documents" in tables:
-                    cur.execute(
-                        """
-                        SELECT COUNT(*)
-                        FROM chunks c
-                        LEFT JOIN documents d
-                            ON c.document_id = d.document_id
-                           AND c.document_version = d.document_version
-                        WHERE d.document_id IS NULL OR c.tenant_id <> d.tenant_id;
-                        """
-                    )
-                    cross_tenant = int(cur.fetchone()[0])
+                    cross_tenant = _count_cross_tenant_or_orphan_chunks(cur)
 
     return InspectionReport(
         tables=tables,
@@ -123,18 +131,8 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
     doc_cols = _table_columns(cur, "documents")
     chunk_cols = _table_columns(cur, "chunks")
 
-    # 1. Fail loudly if cross-tenant chunk mismatches exist.
-    cur.execute(
-        """
-        SELECT COUNT(*)
-        FROM chunks c
-        LEFT JOIN documents d
-            ON c.document_id = d.document_id
-           AND c.document_version = d.document_version
-        WHERE d.document_id IS NULL OR c.tenant_id <> d.tenant_id;
-        """
-    )
-    mismatches = int(cur.fetchone()[0])
+    # 1. Fail loudly if orphaned or cross-tenant chunk mismatches exist.
+    mismatches = _count_cross_tenant_or_orphan_chunks(cur)
     if mismatches > 0:
         raise MigrationError(
             f"Found {mismatches} orphaned or cross-tenant chunk row(s). "
@@ -251,7 +249,7 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
         """
     )
 
-    # 5. Create document_pages table and backfill from existing chunks so nothing is lost.
+    # 5. Create document_pages table and backfill legacy rows with explicit provenance.
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS document_pages (
@@ -261,6 +259,8 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
             page_number INTEGER NOT NULL CHECK (page_number >= 1),
             raw_text TEXT NOT NULL,
             cleaned_text TEXT NOT NULL,
+            text_source TEXT NOT NULL DEFAULT 'extracted'
+                CHECK (text_source IN ('extracted', 'reconstructed_legacy_chunks')),
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY (tenant_id, document_id, document_version, page_number),
             FOREIGN KEY (tenant_id, document_id, document_version)
@@ -272,7 +272,8 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
     cur.execute(
         """
         INSERT INTO document_pages (
-            tenant_id, document_id, document_version, page_number, raw_text, cleaned_text
+            tenant_id, document_id, document_version, page_number,
+            raw_text, cleaned_text, text_source
         )
         SELECT
             tenant_id,
@@ -280,7 +281,8 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
             document_version,
             page_number,
             string_agg(text, E'\n\n' ORDER BY chunk_id),
-            string_agg(text, E'\n\n' ORDER BY chunk_id)
+            string_agg(text, E'\n\n' ORDER BY chunk_id),
+            'reconstructed_legacy_chunks'
         FROM chunks
         GROUP BY tenant_id, document_id, document_version, page_number
         ON CONFLICT (tenant_id, document_id, document_version, page_number) DO NOTHING;
@@ -334,6 +336,31 @@ def _apply_002_milestone_6_1(cur: Any) -> None:
     )
 
 
+def _apply_003_provenance(cur: Any) -> None:
+    """Add explicit text_source provenance column to document_pages."""
+    page_cols = _table_columns(cur, "document_pages")
+    if "text_source" not in page_cols:
+        cur.execute(
+            "ALTER TABLE document_pages "
+            "ADD COLUMN text_source TEXT NOT NULL DEFAULT 'extracted' "
+            "CHECK (text_source IN ('extracted', 'reconstructed_legacy_chunks'));"
+        )
+    # Mark pages reconstructed from pre-6.1 legacy documents (NULL model_revision)
+    # so they are never misrepresented as verified original extracted page text.
+    cur.execute(
+        """
+        UPDATE document_pages p
+        SET text_source = 'reconstructed_legacy_chunks'
+        FROM documents d
+        WHERE p.tenant_id = d.tenant_id
+          AND p.document_id = d.document_id
+          AND p.document_version = d.document_version
+          AND d.model_revision IS NULL
+          AND p.raw_text = p.cleaned_text;
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -343,6 +370,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("001_initial_schema")
         if "002_milestone_6_1_integrity" not in report.applied_migrations:
             pending.append("002_milestone_6_1_integrity")
+        if "003_milestone_6_1_provenance" not in report.applied_migrations:
+            pending.append("003_milestone_6_1_provenance")
         return pending
 
     applied_now: list[str] = []
@@ -360,17 +389,23 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             tables = _existing_tables(cur)
             if "documents" not in tables:
                 cur.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
-                cur.execute(
-                    "INSERT INTO schema_migrations (version, description) "
-                    "VALUES (%s, %s) ON CONFLICT (version) DO NOTHING;",
+                for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
-                )
-                cur.execute(
-                    "INSERT INTO schema_migrations (version, description) "
-                    "VALUES (%s, %s) ON CONFLICT (version) DO NOTHING;",
-                    ("002_milestone_6_1_integrity", "Tenant-aware FKs, pages table, dedup index"),
-                )
-                applied_now.extend(["001_initial_schema", "002_milestone_6_1_integrity"])
+                    (
+                        "002_milestone_6_1_integrity",
+                        "Tenant-aware FKs, document_pages table, dedup unique index",
+                    ),
+                    (
+                        "003_milestone_6_1_provenance",
+                        "Explicit text_source provenance on document_pages",
+                    ),
+                ):
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) "
+                        "VALUES (%s, %s) ON CONFLICT (version) DO NOTHING;",
+                        (version, desc),
+                    )
+                    applied_now.append(version)
             else:
                 cur.execute(
                     "SELECT 1 FROM schema_migrations WHERE version = %s;",
@@ -379,14 +414,28 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                 if cur.fetchone() is None:
                     _apply_002_milestone_6_1(cur)
                     cur.execute(
-                        "INSERT INTO schema_migrations (version, description) "
-                        "VALUES (%s, %s);",
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
                         (
                             "002_milestone_6_1_integrity",
                             "Tenant-aware FKs, document_pages table, dedup unique index",
                         ),
                     )
                     applied_now.append("002_milestone_6_1_integrity")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("003_milestone_6_1_provenance",),
+                )
+                if cur.fetchone() is None:
+                    _apply_003_provenance(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "003_milestone_6_1_provenance",
+                            "Explicit text_source provenance on document_pages",
+                        ),
+                    )
+                    applied_now.append("003_milestone_6_1_provenance")
     return applied_now
 
 

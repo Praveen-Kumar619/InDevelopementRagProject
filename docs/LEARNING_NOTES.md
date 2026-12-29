@@ -100,3 +100,25 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   benchmark that tradeoff in Phase 8.
 - **Why store `model_name` and `model_revision` per chunk:** Prevents accidentally querying
   stale embeddings after a model upgrade, and enables safe side-by-side re-indexing.
+
+## Database Integrity & Reliability Concepts (Milestone 6.1)
+- **Atomic transactions & rollback:** Wrapping document, page, and chunk writes in a single
+  `with conn.transaction():` block means *all* writes succeed together or *none* are saved. If
+  chunk #2 fails, PostgreSQL rolls back the document and page inserts so no half-indexed "ghost"
+  documents remain.
+- **Composite primary & foreign keys:** Using `(tenant_id, document_id, document_version)` as
+  the key guarantees at the database level that a chunk for `tenant-b` can never point to a
+  document owned by `tenant-a`.
+- **Content hashing & idempotent ingestion:** Hashing file bytes (SHA-256) before running the
+  embedding model lets us skip work when the exact same document and indexing config already
+  exist for that tenant—running ingestion twice leaves the database in the exact same state.
+- **Model revision pinning:** Even with the same model name, updated weights can shift vector
+  coordinates. Requiring the immutable commit hash ensures query and document vectors live in
+  the exact same embedding space.
+- **Schema migrations & provenance:** Updating `schema.sql` alone does not alter an already
+  initialized Docker volume. Versioned migrations (`schema_migrations`) upgrade existing data
+  safely, and `text_source` records honestly whether page text was truly extracted or
+  reconstructed from legacy chunks.
+- **Isolated integration tests:** Running DB tests inside a fresh temporary schema
+  (`rag_test_<id>`) and dropping it afterward proves real SQL constraints work without
+  polluting development data.

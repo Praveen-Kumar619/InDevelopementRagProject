@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +42,10 @@ class StorageError(Exception):
 
 class TenantIsolationError(ValueError):
     """Raised when a tenant identifier is missing or a cross-tenant write is attempted."""
+
+
+class ChunkConflictError(ValueError):
+    """Raised when inserting a chunk_id that already exists with conflicting ownership."""
 
 
 @dataclass(frozen=True)
@@ -135,7 +140,7 @@ def validate_chunk_for_storage(
         )
     if chunk.embedding_dimension not in (0, expected_dimension):
         raise EmbeddingCompatibilityError(
-            f"Chunk '{chunk.chunk_id}' metadata reports {chunk.embedding_dimension} dims; "
+            f"Chunk '{chunk.chunk_id}' metadata reports {chunk.embedding_dimension} dimensions; "
             f"schema expects {expected_dimension}."
         )
     return validate_embedding_vector(
@@ -244,12 +249,19 @@ class PgVectorStore:
         tenant_id: str | None = None,
         document_id: str | None = None,
         document_version: int | None = None,
+        document_name: str | None = None,
+        expected_model_name: str | None = None,
+        expected_model_revision: str | None = None,
     ) -> list[tuple[EmbeddedChunk, np.ndarray]]:
         """Validate uniqueness, tenant/document matching, model compatibility, and vectors."""
         validated: list[tuple[EmbeddedChunk, np.ndarray]] = []
         seen_chunk_ids: set[str] = set()
-        first_model = embedded_chunks[0].model_name
-        first_revision = embedded_chunks[0].model_revision
+        first_model = expected_model_name or embedded_chunks[0].model_name
+        first_revision = (
+            expected_model_revision
+            if expected_model_revision is not None
+            else embedded_chunks[0].model_revision
+        )
         first_normalized = embedded_chunks[0].normalized
 
         for chunk in embedded_chunks:
@@ -276,6 +288,11 @@ class PgVectorStore:
                 raise ValueError(
                     f"Chunk '{chunk.chunk_id}' belongs to version {chunk.document_version}, "
                     f"expected {document_version}."
+                )
+            if document_name is not None and chunk.document_name != document_name:
+                raise ValueError(
+                    f"Chunk '{chunk.chunk_id}' has document_name '{chunk.document_name}', "
+                    f"expected '{document_name}'."
                 )
             assert_models_compatible(
                 first_model,
@@ -361,17 +378,21 @@ class PgVectorStore:
     ) -> IngestResult:
         """Atomically persist document, source pages, and chunks in one transaction.
 
-        Rolls back the entire operation if any validation or DB error occurs.
+        Validates complete page sets, metadata consistency across document/pages/chunks,
+        and model compatibility before opening the transaction. Rejects conflicting
+        chunk IDs instead of silently overwriting existing rows.
         """
         tenant = require_tenant_id(doc.tenant_id)
         if doc.document_version < 1 or doc.total_pages < 1:
             raise ValueError("document_version and total_pages must be >= 1.")
+        if doc.chunk_size < 1 or not (0 <= doc.chunk_overlap < doc.chunk_size):
+            raise ValueError("Need chunk_size >= 1 and 0 <= chunk_overlap < chunk_size.")
         if not doc.document_id.strip() or not doc.content_hash.strip():
             raise ValueError("document_id and content_hash must be non-empty.")
         if not pages:
             raise ValueError("Cannot ingest a document with zero pages.")
 
-        # Validate all pages & embeddings BEFORE opening the write transaction.
+        # Validate all pages BEFORE opening the write transaction.
         page_numbers: set[int] = set()
         for page in pages:
             if page.tenant_id != tenant:
@@ -382,9 +403,34 @@ class PgVectorStore:
                 raise ValueError(
                     f"Page {page.page_number} identity does not match DocumentMetadata."
                 )
+            if page.document_name != doc.document_name:
+                raise ValueError(
+                    f"Page {page.page_number} document_name '{page.document_name}' "
+                    f"does not match '{doc.document_name}'."
+                )
+            if page.content_hash != doc.content_hash:
+                raise ValueError(
+                    f"Page {page.page_number} content_hash does not match DocumentMetadata."
+                )
+            if page.total_pages != doc.total_pages:
+                raise ValueError(
+                    f"Page {page.page_number} total_pages={page.total_pages} "
+                    f"does not match DocumentMetadata total_pages={doc.total_pages}."
+                )
             if page.page_number in page_numbers:
                 raise ValueError(f"Duplicate page_number {page.page_number} in document.")
+            if not (1 <= page.page_number <= doc.total_pages):
+                raise ValueError(
+                    f"Page number {page.page_number} is out of range 1..{doc.total_pages}."
+                )
             page_numbers.add(page.page_number)
+
+        expected_pages = set(range(1, doc.total_pages + 1))
+        if page_numbers != expected_pages:
+            missing = sorted(expected_pages - page_numbers)
+            raise ValueError(
+                f"Incomplete page set for '{doc.document_name}': missing page(s) {missing}."
+            )
 
         validated_chunks = (
             self._validate_chunk_batch(
@@ -392,6 +438,9 @@ class PgVectorStore:
                 tenant_id=tenant,
                 document_id=doc.document_id,
                 document_version=doc.document_version,
+                document_name=doc.document_name,
+                expected_model_name=doc.model_name,
+                expected_model_revision=doc.model_revision,
             )
             if embedded_chunks
             else []
@@ -418,28 +467,20 @@ class PgVectorStore:
         """
         page_sql = """
             INSERT INTO document_pages (
-                tenant_id, document_id, document_version, page_number, raw_text, cleaned_text
+                tenant_id, document_id, document_version, page_number,
+                raw_text, cleaned_text, text_source
             )
-            VALUES (%s, %s, %s, %s, %s, %s);
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
         """
+        # Plain INSERT (no silent ON CONFLICT overwrite): prevents same-tenant or
+        # cross-tenant chunk_id collisions from clobbering another document's data.
         chunk_sql = """
             INSERT INTO chunks (
                 chunk_id, tenant_id, document_id, document_version, document_name,
                 page_number, text, model_name, model_revision, embedding_dimension,
                 normalized, token_count, truncated, embedding
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector)
-            ON CONFLICT (chunk_id) DO UPDATE SET
-                document_name = EXCLUDED.document_name,
-                text = EXCLUDED.text,
-                model_name = EXCLUDED.model_name,
-                model_revision = EXCLUDED.model_revision,
-                embedding_dimension = EXCLUDED.embedding_dimension,
-                normalized = EXCLUDED.normalized,
-                token_count = EXCLUDED.token_count,
-                truncated = EXCLUDED.truncated,
-                embedding = EXCLUDED.embedding
-            WHERE chunks.tenant_id = EXCLUDED.tenant_id;
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector);
         """
 
         try:
@@ -471,6 +512,7 @@ class PgVectorStore:
                                 page.page_number,
                                 raw_text,
                                 page.text,
+                                "extracted",
                             ),
                         )
                     for chunk, vec in validated_chunks:
@@ -493,22 +535,25 @@ class PgVectorStore:
                                 _format_vector_literal(vec),
                             ),
                         )
-                        if hasattr(cur, "rowcount") and cur.rowcount == 0:
-                            raise TenantIsolationError(
-                                f"Chunk ID '{chunk.chunk_id}' already belongs to another tenant."
-                            )
         except Exception as error:
-            if _is_unique_violation(error) and model_name is not None:
-                existing = self.find_indexed_document(
-                    tenant_id=tenant,
-                    content_hash=doc.content_hash,
-                    model_name=model_name,
-                    model_revision=model_revision,
-                    chunk_size=doc.chunk_size,
-                    chunk_overlap=doc.chunk_overlap,
-                )
-                if existing is not None:
-                    return existing
+            if _is_unique_violation(error):
+                if model_name is not None:
+                    existing = self.find_indexed_document(
+                        tenant_id=tenant,
+                        content_hash=doc.content_hash,
+                        model_name=model_name,
+                        model_revision=model_revision,
+                        chunk_size=doc.chunk_size,
+                        chunk_overlap=doc.chunk_overlap,
+                    )
+                    if existing is not None:
+                        return existing
+                constraint = getattr(getattr(error, "diag", None), "constraint_name", "") or ""
+                if "chunks_pkey" in constraint or "chunk_id" in str(error):
+                    raise ChunkConflictError(
+                        f"Chunk ID collision detected while ingesting '{doc.document_name}'; "
+                        "refusing to overwrite existing chunk data."
+                    ) from error
             raise
 
         return IngestResult(
@@ -574,15 +619,18 @@ class PgVectorStore:
     ) -> list[SearchResult]:
         """Run tenant-scoped, revision-compatible exact pgvector cosine similarity search.
 
-        Requires a non-empty `tenant_id` and matches `model_revision` conservatively
-        using `IS NOT DISTINCT FROM` so known revisions never mix with unknown or
-        different revisions.
+        Requires a non-empty `tenant_id` and a verified `model_revision` so unknown
+        or legacy embeddings are never silently treated as compatible.
         """
         tenant = require_tenant_id(tenant_id)
         if top_k < 1:
             raise ValueError("top_k must be >= 1.")
         if not model_name or not model_name.strip():
             raise EmbeddingCompatibilityError("model_name must be non-empty.")
+        if model_revision is None or not model_revision.strip():
+            raise EmbeddingCompatibilityError(
+                f"A verified model_revision is required to query '{model_name}'."
+            )
 
         query = validate_embedding_vector(
             query_vector,
@@ -604,12 +652,12 @@ class PgVectorStore:
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
-              AND model_revision IS NOT DISTINCT FROM %s
+              AND model_revision = %s
               AND truncated = FALSE
             ORDER BY embedding <=> %s::vector ASC, chunk_id ASC
             LIMIT %s;
         """
-        params: list[Any] = [literal, tenant, model_name.strip(), model_revision, literal, top_k]
+        params: list[Any] = [literal, tenant, model_name.strip(), model_revision.strip(), literal, top_k]
         with self._conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -638,6 +686,10 @@ class PgVectorStore:
     ) -> VectorIndex:
         """Load one tenant's compatible stored chunks into an immutable NumPy VectorIndex."""
         tenant = require_tenant_id(tenant_id)
+        if model_revision is None or not model_revision.strip():
+            raise EmbeddingCompatibilityError(
+                f"A verified model_revision is required to load index for '{model_name}'."
+            )
         sql = """
             SELECT
                 chunk_id,
@@ -657,17 +709,17 @@ class PgVectorStore:
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
-              AND model_revision IS NOT DISTINCT FROM %s
+              AND model_revision = %s
             ORDER BY chunk_id ASC;
         """
         with self._conn.cursor() as cur:
-            cur.execute(sql, (tenant, model_name, model_revision))
+            cur.execute(sql, (tenant, model_name, model_revision.strip()))
             rows = cur.fetchall()
 
         if not rows:
             raise ValueError(
                 f"No stored chunks found for tenant='{tenant}', model='{model_name}', "
-                f"revision='{model_revision or 'unknown'}'."
+                f"revision='{model_revision}'."
             )
         chunks = [
             EmbeddedChunk(
@@ -678,7 +730,11 @@ class PgVectorStore:
                 tenant_id=row[4],
                 page_number=int(row[5]),
                 text=row[6],
-                embedding=np.asarray(row[13], dtype=np.float32),
+                embedding=(
+                    row[13].to_numpy().astype(np.float32, copy=False)
+                    if hasattr(row[13], "to_numpy")
+                    else np.asarray(row[13], dtype=np.float32)
+                ),
                 model_name=row[7],
                 model_revision=row[8],
                 embedding_dimension=int(row[9]),
@@ -864,6 +920,22 @@ def main() -> None:
             )
 
         if args.compare:
+            pdf_paths = sorted(args.compare.glob("*.pdf"))
+            if not pdf_paths:
+                raise SystemExit(f"No PDF files found in {args.compare}")
+            # Idempotently ensure the specified corpus folder is indexed for this tenant.
+            for pdf_path in pdf_paths:
+                res = store.ingest_pdf(
+                    pdf_path,
+                    embedder,
+                    tenant_id=tenant,
+                    size=args.size,
+                    overlap=args.overlap,
+                )
+                print(
+                    f"  [{res.status.upper()}] {res.document_name} | id={res.document_id} "
+                    f"| chunks={res.chunk_count} {f'({res.reason})' if res.reason else ''}"
+                )
             revision = embedder.model_revision
             index = store.load_tenant_index(
                 tenant_id=tenant,
@@ -872,20 +944,44 @@ def main() -> None:
             )
             ranked_pg: list[list[tuple[str, int]]] = []
             expected: list[tuple[str, int]] = []
+            np_latencies_ms: list[float] = []
+            pg_latencies_ms: list[float] = []
+            print(
+                f"\nComparing NumPy vs pgvector on tenant='{tenant}' "
+                f"({len(index.chunks)} chunks, model={embedder.model_name}, rev={revision}):"
+            )
             for query in DEMO_QUERIES:
-                comp = compare_retrieval(
-                    query,
-                    embedder,
+                q_vec = embedder.embed_query(query)
+                t0 = time.perf_counter()
+                np_res = search_index(
+                    q_vec,
                     index,
-                    store,
+                    top_k=args.top_k,
+                    query_model_name=embedder.model_name,
+                    query_model_revision=revision,
+                )
+                np_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+                t1 = time.perf_counter()
+                pg_res = store.search_similar(
+                    q_vec,
                     tenant_id=tenant,
+                    model_name=embedder.model_name,
+                    model_revision=revision,
                     top_k=args.top_k,
                 )
+                pg_latencies_ms.append((time.perf_counter() - t1) * 1000.0)
+
+                np_ids = [r.chunk_id for r in np_res]
+                pg_ids = [r.chunk_id for r in pg_res]
+                pg_scores = {r.chunk_id: r.score for r in pg_res}
+                diffs = [abs(r.score - pg_scores[r.chunk_id]) for r in np_res if r.chunk_id in pg_scores]
+                max_diff = max(diffs) if diffs else 0.0
                 print(
-                    f"Query: {comp.query}\n"
-                    f"  Exact rank match: {comp.exact_rank_match} | "
-                    f"Overlap: {comp.chunk_id_overlap}/{args.top_k} | "
-                    f"Max score diff: {comp.max_score_diff:.8f}"
+                    f"Query: {query}\n"
+                    f"  Exact rank match: {np_ids == pg_ids} | "
+                    f"Overlap: {len(set(np_ids) & set(pg_ids))}/{args.top_k} | "
+                    f"Max score diff: {max_diff:.8f}"
                 )
             for query, doc_name, page_num in EVAL_QUERIES:
                 vec = embedder.embed_query(query)
@@ -899,9 +995,17 @@ def main() -> None:
                 ranked_pg.append([(r.document_name, r.page_number) for r in pg_res])
                 expected.append((doc_name, page_num))
             metrics = compute_ranking_metrics(ranked_pg, expected, ks=(1, 3))
-            print("\nPreliminary pgvector evaluation (6 answerable queries, 3 PDFs / 6 chunks):")
+            print(
+                f"\nPreliminary pgvector evaluation (6 answerable queries, "
+                f"{len(pdf_paths)} PDFs / {len(index.chunks)} chunks):"
+            )
             for k, v in metrics.items():
                 print(f"  {k}: {v:.4f}")
+            print(
+                f"\nMean search-only latency (excl. embedding generation, tiny corpus):\n"
+                f"  NumPy:    {sum(np_latencies_ms) / len(np_latencies_ms):.3f} ms/query\n"
+                f"  pgvector: {sum(pg_latencies_ms) / len(pg_latencies_ms):.3f} ms/query"
+            )
 
         if args.query:
             vec = embedder.embed_query(args.query)
