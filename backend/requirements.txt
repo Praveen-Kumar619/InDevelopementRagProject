@@ -6,3 +6,5 @@ pytest==8.4.2
 numpy==2.5.5
 torch==2.16.0+cpu
 sentence-transformers==6.3.0
+psycopg[binary]==3.3.11
+pgvector==0.5.1

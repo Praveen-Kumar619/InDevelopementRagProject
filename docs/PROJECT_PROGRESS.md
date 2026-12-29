@@ -38,8 +38,19 @@
   - **Test results:** Baseline before edits `43 passed in 33.27s`. After edits: `49 passed in 1.19s` (unit tests, 0 failures) + `2 passed in 26.38s` (offline integration tests, 0 warnings).
   - **Readiness for Milestone 6:** Embedding metadata, compatibility validation, strict shape/norm checks, and non-zero/non-truncated enforcement are now in place before introducing PostgreSQL/pgvector.
 
+- **Milestone 6 — Persistent vector storage (PostgreSQL + pgvector) — complete & live-verified:**
+  - Installed `psycopg[binary]==3.3.11` and `pgvector==0.5.1` in `.venv`.
+  - Added `docker-compose.yml` (`pgvector/pgvector:pg17`), `.env.example`, and `backend/app/storage/schema.sql` with `documents` and `chunks` tables, `(document_id, document_version)` primary/foreign keys, `(tenant_id, content_hash)` deduplication index, model/revision/norm metadata columns, and `vector(384)`.
+  - Implemented `backend/app/storage/pgvector_store.py` (`PgVectorStore`, `DocumentMetadata`, `validate_chunk_for_storage()`, `compare_retrieval()`, CLI supporting `--init`, `--ingest`, `--compare`, `--query`, `--offline`).
+  - Returns the same `SearchResult` dataclass as NumPy retrieval using exact cosine distance (`1 - (embedding <=> %s::vector)`) with deterministic tie-breaking by `chunk_id`.
+  - Started `rag_pgvector` (`pgvector/pgvector:pg17`) via Docker Compose (healthy, schema auto-applied).
+  - Verified live NumPy-vs-pgvector comparison (`--compare ../data/sample_documents --offline --top-k 3 --tenant-id demo-tenant`):
+    - **7/7 exact rank matches** across all demo queries
+    - **3/3 chunk ID overlap** on every query
+    - **Max score diff:** `0.00000008` (range `0.00000002`–`0.00000008`, float32 precision)
+  - Verified tests: **56 unit tests passed** (`3.88s`) + **1 live `@pytest.mark.postgres` integration test passed** (`54.28s`, 0 warnings).
+
 ## Planned (not yet implemented)
-- Milestone 6: PostgreSQL + pgvector persistent storage.
 - Milestone 7: Basic local RAG generation with Ollama and citations.
 - Phase 2+: Advanced ingestion, BM25/hybrid/RRF/reranking, LangChain, LangGraph, RBAC/multi-tenancy, RAGAS, FastAPI, React UI, Docker/CI.
 

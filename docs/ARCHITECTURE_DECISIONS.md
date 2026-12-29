@@ -53,3 +53,15 @@
 17. **Explicit truncated `MRR@K` naming:** Because `evaluate_retrieval()` only inspects up to
     `max(ks)` results, the metric is reported as `MRR@{max_k}` (e.g., `MRR@3`), not unrestricted
     `MRR`. `Recall@K` assumes one relevant `(document_name, page_number)` per query.
+18. **PostgreSQL + pgvector schema (`documents` + `chunks`):** Logical document versions are keyed
+    by `(document_id, document_version)` separately from `content_hash` (indexed with `tenant_id`
+    for future per-tenant deduplication). `chunks` enforces foreign-key integrity with
+    `ON DELETE CASCADE`, stores `model_name`, `model_revision`, `embedding_dimension`, `normalized`,
+    and `token_count`, and uses `vector(384)` matching `all-MiniLM-L6-v2`.
+19. **Exact pgvector cosine search before ANN indexing:** `PgVectorStore.search_similar()` uses
+    exact cosine distance (`1 - (embedding <=> query)`) filtered by `model_name` (and optional
+    `tenant_id` / `model_revision`) with deterministic `chunk_id` tie-breaking. Approximate indexes
+    (HNSW / IVFFlat) are deferred until Phase 8 recall-vs-latency benchmarking on larger corpora.
+20. **Driver & adapter (`psycopg[binary]==3.3.11` + `pgvector==0.5.1`):** Chosen for native
+    Python 3.13.5 wheels, parameterized queries, clean transaction handling, and zero-cost local
+    deployment via `docker-compose.yml` (`pgvector/pgvector:pg17`).

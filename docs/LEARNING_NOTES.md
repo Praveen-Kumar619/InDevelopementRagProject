@@ -85,3 +85,18 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
 - **Model revision caveat:** On Windows with `huggingface_hub` cache, `tokenizer.name_or_path`
   may report the model ID rather than the snapshot folder hash, so `model_revision` is best-effort
   and safely falls back to `None` (`unknown`) when not exposed.
+
+## Persistent Vector Storage — pgvector (Milestone 6)
+- **Why PostgreSQL + pgvector:** Keeps relational metadata (`documents`, `tenant_id`,
+  `document_version`, `content_hash`) and vector embeddings in the **same ACID database**, so
+  joins, foreign keys, cascades, and future Row-Level Security (RLS) stay consistent.
+- **pgvector distance operators:**
+  - `<->` Euclidean (L2) distance
+  - `<#>` Negative inner product
+  - `<=>` Cosine distance (`1 - cosine_similarity`), so `similarity = 1 - (embedding <=> query)`.
+- **Exact search vs. ANN (HNSW / IVFFlat):** Without an ANN index, pgvector scans all matching
+  rows for exact cosine distance (100% recall, matches NumPy within floating-point precision).
+  ANN indexes trade a small recall loss for sub-millisecond search at large scale—we will
+  benchmark that tradeoff in Phase 8.
+- **Why store `model_name` and `model_revision` per chunk:** Prevents accidentally querying
+  stale embeddings after a model upgrade, and enables safe side-by-side re-indexing.
