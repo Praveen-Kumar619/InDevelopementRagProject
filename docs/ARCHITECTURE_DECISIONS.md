@@ -91,3 +91,13 @@
 26. **Isolated temporary-schema DB testing (Milestone 6.1):**
     Each `@pytest.mark.postgres` test creates and drops its own `rag_test_<id>` schema inside
     `TEST_DATABASE_URL`, keeping development tables in `public` clean and tests repeatable.
+27. **Zero-dependency Ollama HTTP client & optional CPU mode (Milestone 7):**
+    `OllamaClient` calls local Ollama (`http://127.0.0.1:11434/api/chat`) using Python's stdlib
+    `urllib.request` so no extra SDK dependency is needed and inference stays 100% local and ₹0.
+    Supports optional `num_gpu=0` (`--cpu`) to avoid Windows CUDA shared-object failures.
+28. **Strict prompt grounding, 1:1 citation mapping & abstention (Milestone 7):**
+    `build_context_and_citations()` omits whole chunks rather than overflowing
+    `max_context_chars`, guaranteeing every `[S#]` tag maps 1:1 to a verified `Citation`.
+    `extract_citations()` surfaces any hallucinated tag (`unknown_citations`). When retrieval is
+    empty, `answer_from_results()` abstains immediately without invoking the LLM; when the LLM
+    abstains, returned citations are cleared so unrelated pages are never cited.

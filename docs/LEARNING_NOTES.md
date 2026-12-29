@@ -122,3 +122,18 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
 - **Isolated integration tests:** Running DB tests inside a fresh temporary schema
   (`rag_test_<id>`) and dropping it afterward proves real SQL constraints work without
   polluting development data.
+
+## Basic Local RAG Generation — Ollama & Grounded Citations (Milestone 7)
+- **Complete basic RAG loop:** `Query -> Embed -> pgvector retrieve (top-K, tenant-scoped) ->
+  Build numbered context [S1], [S2] -> Strict grounding prompt -> Local Ollama LLM ->
+  Extract verified citations & detect abstention`.
+- **Why temperature `0.0`:** Keeps grounded factual QA more deterministic and less likely to
+  invent policies outside the provided excerpts.
+- **Why tag sources as `[S1]`, `[S2]` instead of asking the LLM to type UUIDs/filenames:** LLMs
+  frequently garble long IDs or filenames. Short tags let our code deterministically map `[S1]`
+  back to the exact verified `document_name`, `page_number`, and `chunk_id`, and catch
+  hallucinated tags like `[S9]`.
+- **Why strict grounding can over-abstain:** On *"How many vacation days do employees receive?"*,
+  `llama3:latest` abstained because our prompt forbade extrapolation and the policy literally
+  reads *"annual leave"* (plus sick leave ranked #1). That trade-off is *safe* (preferring
+  abstention over hallucination) and motivates query rewriting and hybrid search later.

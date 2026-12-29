@@ -3,15 +3,16 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1, Milestones 1–6.1):**
+**Implemented and verified (Phase 1 complete — Milestones 1–7):**
 - Page-level PDF text extraction with collision-free document identity (`document_id`, SHA-256 `content_hash`, version, tenant)
 - Text cleaning with conservative compound/acronym hyphen preservation and `raw_text` retention
 - Overlapping word-boundary chunking with page-level isolation and collision-free chunk IDs
 - Local CPU embedding generation with `sentence-transformers/all-MiniLM-L6-v2` (384 dims), strict shape/norm validation, token-limit rejection, verified model revision pinning, and `--offline` cache mode
 - Manual vectorized NumPy cosine similarity search with immutable read-only `VectorIndex` (no duplicate chunk IDs), conservative revision compatibility checks, zero-vector rejection, truncated `MRR@K` metrics, and single-query / interactive CLI modes
 - Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
+- End-to-end basic local RAG generation with Ollama (`backend/app/generation/`: zero-dependency HTTP client, bounded context construction, strict grounding prompt, inline `[S1]`/`[S2]` page-level citation extraction, unknown-citation flagging, and explicit abstention when evidence is missing)
 
-**Not yet implemented:** Ollama local LLM generation (Milestone 7), LangChain, LangGraph, BM25/hybrid/RRF/reranking, full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
+**Not yet implemented:** Advanced ingestion (DOCX, TXT, OCR, tables), BM25/hybrid/RRF/reranking, LangChain, LangGraph, full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
 
 ## Setup (verified with Python 3.13.5 on Windows)
 From the project root:
@@ -58,12 +59,23 @@ From the project root:
 ## Offline Mode
 After downloading `sentence-transformers/all-MiniLM-L6-v2` once, pass `--offline` to CLI commands (or set `$env:HF_HUB_OFFLINE = "1"` / `export HF_HUB_OFFLINE=1`). This passes `local_files_only=True` to Sentence Transformers so no remote model repository calls are made.
 
+## Run End-to-End Basic RAG (Milestone 7)
+Requires a running local Ollama server (tested with `ollama 0.40.26` and `llama3:latest`):
+
+    cd backend
+    python -m app.generation.rag_pipeline --tenant-id m61-verify --query "How much paid sick leave is available?" --top-k 2 --offline --cpu
+    python -m app.generation.rag_pipeline --tenant-id m61-verify --demo --top-k 2 --offline --cpu
+
+Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
+
 ## Run Tests
     cd backend
-    python -m pytest -v -m "not integration and not postgres"   # 60 unit tests (<1s)
+    python -m pytest -v -m "not integration and not postgres and not ollama"   # 66 unit tests (~1s)
     $env:HF_HUB_OFFLINE = "1"
-    python -m pytest -v -m integration                         # 2 real offline embedding tests
-    python -m pytest -v -m postgres                            # 6 isolated temp-schema PostgreSQL tests
+    python -m pytest -v -m integration                                         # 2 real offline embedding tests
+    python -m pytest -v -m postgres                                            # 6 isolated temp-schema PostgreSQL tests
+    $env:OLLAMA_CPU = "1"
+    python -m pytest -v -m ollama                                              # 1 live local Ollama RAG test
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 
@@ -72,6 +84,7 @@ Integration tests create and drop their own temporary schema (`rag_test_<id>`) i
 - `backend/app/embeddings/` generates validated local dense embeddings
 - `backend/app/retrieval/` aligned `VectorIndex`, NumPy cosine search, and evaluation
 - `backend/app/storage/` `schema.sql`, versioned `migrations.py`, and `PgVectorStore`
-- `backend/tests/` unit, embedding integration, and isolated PostgreSQL tests
+- `backend/app/generation/` Ollama client, grounding prompts, citation extraction, and basic RAG pipeline
+- `backend/tests/` unit, embedding integration, isolated PostgreSQL, and Ollama RAG tests
 - `data/sample_documents/` three fictional two-page PDFs, safe to share
 - `docs/` progress, decisions and learning notes

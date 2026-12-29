@@ -31,10 +31,25 @@
     - Exact rank match: **7/7**, Top-3 overlap: **3/3**, max score diff: **`0.00000009`**.
     - Preliminary evaluation (6 answerable queries, tiny 3-PDF / 6-chunk corpus): `Recall@1=0.8333`, `Recall@3=1.0000`, `MRR@3=0.9167`.
     - Mean search-only latency (excl. embedding generation): NumPy `0.351 ms/query` vs pgvector `7.431 ms/query` (tiny corpus dominated by localhost TCP round-trip).
+- **Milestone 7 — Basic local RAG generation (Ollama + grounded citations) — complete & live-verified:**
+  - Implemented `backend/app/generation/` with zero extra Python dependencies:
+    - `prompts.py` — bounded context construction (`[S1]`, `[S2]` source blocks), strict grounding system prompt with prompt-injection hygiene, citation extraction + unknown-tag flagging, and abstention detection.
+    - `ollama_client.py` — minimal stdlib HTTP client for local Ollama `/api/chat` and `/api/tags`, with optional `num_gpu=0` (`--cpu`) support.
+    - `rag_pipeline.py` — `answer_from_results()`, `run_pgvector_rag()`, `format_rag_answer()`, and CLI (`--tenant-id`, `--query`, `--demo`, `--llm-model`, `--offline`, `--cpu`).
+  - Added `backend/tests/test_rag_pipeline.py` (6 fast unit tests + 1 live `@pytest.mark.ollama` integration test).
+  - **Verified test results:**
+    - Unit tests (`pytest -v -m "not integration and not postgres and not ollama"`): **66 passed in 1.32s**
+    - Live Ollama integration test (`OLLAMA_CPU=1 pytest -v -m ollama`, `llama3:latest`): **1 passed in 20.50s**
+  - **Live 7-query end-to-end RAG demo (`tenant='m61-verify'`, `llama3:latest`, `--cpu`, `top_k=2`):**
+    - 5/6 answerable queries **ANSWERED** with exact `[S1]` page-level citations and correct facts (`10 days`, `30 days`, `Finance head`, `15 minutes`, `5 working days`).
+    - *"What is the company's maternity leave policy?"* (unsupported): **ABSTAINED** cleanly (0 citations, no hallucination).
+    - *"How many vacation days do employees receive?"*: **ABSTAINED** under strict grounding because source text says *"annual leave"* (18 days) rather than *"vacation days"* (and rank-1 was *sick leave*). Clear motivation for query rewriting and hybrid search in Phases 3 & 5.
+  - **This completes Phase 1 (basic end-to-end local RAG).**
 
 ## Planned (not yet implemented)
-- Milestone 7: Basic local RAG generation with Ollama and grounded page-level citations.
-- Phase 2+: Advanced ingestion (DOCX, TXT, OCR, tables), BM25/hybrid/RRF/reranking, LangChain, LangGraph, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
+- Phase 2: Advanced ingestion (DOCX, TXT, OCR, table extraction, token-aware/semantic chunking).
+- Phase 3: BM25, hybrid search, RRF, cross-encoder reranking.
+- Phase 4+: LangChain, LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
 
 ## Known limitations
 - Tenant scoping is currently application-enforced (foundational only), **not** full enterprise authentication, RBAC, document ACLs, or PostgreSQL Row-Level Security (planned for Phase 6).
