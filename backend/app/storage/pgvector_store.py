@@ -748,6 +748,60 @@ class PgVectorStore:
         )
         return self.ingest_document(doc, pages, embedded)
 
+    def _assert_profile_consistent(
+        self,
+        *,
+        tenant_id: str,
+        retrieval_profile: str,
+        model_name: str,
+        model_revision: str,
+        include_incomplete: bool = False,
+    ) -> None:
+        """Ensure a retrieval_profile does not silently mix incompatible configs or duplicate extractions."""
+        status_clause = "" if include_incomplete else "AND extraction_status = 'complete'"
+        sql_chunk_cfg = f"""
+            SELECT COUNT(DISTINCT (
+                chunk_size,
+                chunk_overlap,
+                chunking_strategy,
+                chunking_config_hash
+            ))
+            FROM documents
+            WHERE tenant_id = %s
+              AND retrieval_profile = %s
+              AND model_name = %s
+              AND model_revision = %s
+              {status_clause};
+        """
+        sql_dup_extract = f"""
+            SELECT COUNT(*) FROM (
+                SELECT content_hash
+                FROM documents
+                WHERE tenant_id = %s
+                  AND retrieval_profile = %s
+                  AND model_name = %s
+                  AND model_revision = %s
+                  {status_clause}
+                GROUP BY content_hash
+                HAVING COUNT(DISTINCT extraction_config_hash) > 1
+            ) dup;
+        """
+        params = (tenant_id, retrieval_profile, model_name, model_revision)
+        with self._conn.cursor() as cur:
+            cur.execute(sql_chunk_cfg, params)
+            row1 = cur.fetchone()
+            if not row1 or not isinstance(row1[0], int):
+                return
+            distinct_chunk_configs = int(row1[0])
+            cur.execute(sql_dup_extract, params)
+            row2 = cur.fetchone()
+            dup_extracts = int(row2[0]) if row2 and isinstance(row2[0], int) else 0
+        if distinct_chunk_configs > 1 or dup_extracts > 0:
+            raise StorageError(
+                f"Incompatible indexing configurations detected under tenant='{tenant_id}', "
+                f"retrieval_profile='{retrieval_profile}'. Use a dedicated retrieval_profile per configuration."
+            )
+
     def search_similar(
         self,
         query_vector: np.ndarray,
@@ -757,6 +811,8 @@ class PgVectorStore:
         model_revision: str | None,
         top_k: int = 3,
         retrieval_profile: str | None = "default",
+        include_incomplete: bool = False,
+        strict_profile: bool = True,
     ) -> list[SearchResult]:
         """Run tenant-scoped, profile-scoped, revision-compatible exact pgvector search."""
         tenant = require_tenant_id(tenant_id)
@@ -776,29 +832,35 @@ class PgVectorStore:
             label="query_vector",
         )
         literal = _format_vector_literal(query)
-        profile_clause = "AND retrieval_profile = %s" if retrieval_profile is not None else ""
+        profile_clause = "AND c.retrieval_profile = %s" if retrieval_profile is not None else ""
+        status_clause = "" if include_incomplete else "AND d.extraction_status = 'complete'"
         sql = f"""
             SELECT
-                chunk_id,
-                document_id::text,
-                document_name,
-                document_version,
-                tenant_id,
-                page_number,
-                text,
-                1 - (embedding <=> %s::vector) AS similarity,
-                file_format,
-                source_unit_type,
-                source_location,
-                section_title,
-                physical_page_number
-            FROM chunks
-            WHERE tenant_id = %s
-              AND model_name = %s
-              AND model_revision = %s
+                c.chunk_id,
+                c.document_id::text,
+                c.document_name,
+                c.document_version,
+                c.tenant_id,
+                c.page_number,
+                c.text,
+                1 - (c.embedding <=> %s::vector) AS similarity,
+                c.file_format,
+                c.source_unit_type,
+                c.source_location,
+                c.section_title,
+                c.physical_page_number
+            FROM chunks c
+            JOIN documents d
+              ON d.tenant_id = c.tenant_id
+             AND d.document_id = c.document_id
+             AND d.document_version = c.document_version
+            WHERE c.tenant_id = %s
+              AND c.model_name = %s
+              AND c.model_revision = %s
               {profile_clause}
-              AND truncated = FALSE
-            ORDER BY embedding <=> %s::vector ASC, chunk_id ASC
+              {status_clause}
+              AND c.truncated = FALSE
+            ORDER BY c.embedding <=> %s::vector ASC, c.chunk_id ASC
             LIMIT %s;
         """
         params: list[Any] = [literal, tenant, model_name.strip(), model_revision.strip()]
@@ -808,6 +870,15 @@ class PgVectorStore:
         with self._conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
+
+        if retrieval_profile is not None and strict_profile:
+            self._assert_profile_consistent(
+                tenant_id=tenant,
+                retrieval_profile=retrieval_profile.strip(),
+                model_name=model_name.strip(),
+                model_revision=model_revision.strip(),
+                include_incomplete=include_incomplete,
+            )
 
         return [
             SearchResult(
@@ -825,9 +896,99 @@ class PgVectorStore:
                 source_location=row[10] if len(row) > 10 else None,
                 section_title=row[11] if len(row) > 11 else None,
                 physical_page_number=int(row[12]) if len(row) > 12 and row[12] is not None else None,
+                retrieval_method="dense",
+                retrieval_profile=retrieval_profile.strip() if retrieval_profile else "default",
+                dense_score=float(row[7]),
+                dense_rank=rank,
             )
             for rank, row in enumerate(rows, start=1)
         ]
+
+    def load_bm25_chunks(
+        self,
+        *,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+        include_incomplete: bool = False,
+    ) -> list[Any]:
+        """Load tenant- and profile-scoped chunks for BM25 index construction."""
+        from app.retrieval.bm25_search import BM25ChunkRecord
+
+        tenant = require_tenant_id(tenant_id)
+        profile = retrieval_profile.strip() or "default"
+        status_clause = "" if include_incomplete else "AND d.extraction_status = 'complete'"
+        sql = f"""
+            SELECT
+                c.chunk_id,
+                c.document_id::text,
+                c.document_name,
+                c.document_version,
+                c.tenant_id,
+                c.page_number,
+                c.text,
+                c.file_format,
+                c.source_unit_type,
+                c.source_location,
+                c.section_title,
+                c.physical_page_number,
+                c.retrieval_profile
+            FROM chunks c
+            JOIN documents d
+              ON d.tenant_id = c.tenant_id
+             AND d.document_id = c.document_id
+             AND d.document_version = c.document_version
+            WHERE c.tenant_id = %s
+              AND c.retrieval_profile = %s
+              {status_clause}
+              AND c.truncated = FALSE
+            ORDER BY c.chunk_id ASC;
+        """
+        with self._conn.cursor() as cur:
+            cur.execute(sql, (tenant, profile))
+            rows = cur.fetchall()
+        return [
+            BM25ChunkRecord(
+                chunk_id=row[0],
+                document_id=row[1],
+                document_name=row[2],
+                document_version=int(row[3]),
+                tenant_id=row[4],
+                page_number=int(row[5]),
+                text=row[6],
+                file_format=row[7],
+                source_unit_type=row[8],
+                source_location=row[9],
+                section_title=row[10],
+                physical_page_number=int(row[11]) if row[11] is not None else None,
+                retrieval_profile=row[12],
+            )
+            for row in rows
+        ]
+
+    def delete_document(
+        self,
+        *,
+        tenant_id: str,
+        document_id: str,
+        document_version: int | None = None,
+    ) -> int:
+        """Delete a tenant-scoped document (and cascading pages/chunks). Returns deleted rows."""
+        tenant = require_tenant_id(tenant_id)
+        if not document_id or not document_id.strip():
+            raise ValueError("document_id must be non-empty.")
+        with self._conn.transaction():
+            with self._conn.cursor() as cur:
+                if document_version is None:
+                    cur.execute(
+                        "DELETE FROM documents WHERE tenant_id = %s AND document_id = %s;",
+                        (tenant, document_id.strip()),
+                    )
+                else:
+                    cur.execute(
+                        "DELETE FROM documents WHERE tenant_id = %s AND document_id = %s AND document_version = %s;",
+                        (tenant, document_id.strip(), document_version),
+                    )
+                return int(cur.rowcount or 0)
 
     def load_tenant_index(
         self,
@@ -836,6 +997,8 @@ class PgVectorStore:
         model_name: str,
         model_revision: str | None,
         retrieval_profile: str | None = "default",
+        include_incomplete: bool = False,
+        strict_profile: bool = True,
     ) -> VectorIndex:
         """Load one tenant's compatible stored chunks into an immutable NumPy VectorIndex."""
         tenant = require_tenant_id(tenant_id)
@@ -878,6 +1041,15 @@ class PgVectorStore:
         with self._conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
+
+        if retrieval_profile is not None and strict_profile:
+            self._assert_profile_consistent(
+                tenant_id=tenant,
+                retrieval_profile=retrieval_profile.strip(),
+                model_name=model_name.strip(),
+                model_revision=model_revision.strip(),
+                include_incomplete=include_incomplete,
+            )
 
         if not rows:
             raise ValueError(

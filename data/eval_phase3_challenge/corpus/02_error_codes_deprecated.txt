@@ -1,0 +1,4 @@
+Legacy Error Code Draft (Deprecated 2023)
+Code ERR-PGV-408 previously indicated a transient socket retry.
+Code ERR-OLL-502 previously indicated an unconfigured proxy.
+Note: Do not use deprecated 2023 codes for production incident triage.

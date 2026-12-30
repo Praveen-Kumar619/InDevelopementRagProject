@@ -79,6 +79,7 @@ class RAGAnswer:
     truncated: bool = False
     validation_reason: str | None = None
     error: str | None = None
+    retrieval_diagnostics: object | None = None
 
 
 def _validate_retrieved_tenants(results: Sequence[SearchResult], tenant_id: str) -> str:
@@ -305,30 +306,58 @@ def run_pgvector_rag(
     llm_client: ChatModel,
     top_k: int = 3,
     retrieval_profile: str | None = "default",
+    retrieval_mode: str = "dense",
+    hybrid_retriever: object | None = None,
+    bm25_k: int = 20,
+    dense_k: int = 20,
+    fused_k: int = 20,
+    rrf_k: int = 60,
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     temperature: float = 0.0,
     num_predict: int = 512,
 ) -> RAGAnswer:
-    """Retrieve tenant-scoped chunks from pgvector and generate a validated answer."""
+    """Retrieve tenant-scoped chunks (dense, BM25, hybrid, or hybrid_rerank) and generate."""
     tenant = require_tenant_id(tenant_id)
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Query must be a non-empty string.")
 
+    diagnostics = None
     t0 = time.perf_counter()
-    query_vector = embedder.embed_query(query)
-    search_kwargs: dict[str, object] = {
-        "tenant_id": tenant,
-        "model_name": embedder.model_name,
-        "model_revision": embedder.model_revision,
-        "top_k": top_k,
-    }
-    if "retrieval_profile" in inspect.signature(store.search_similar).parameters:
-        search_kwargs["retrieval_profile"] = retrieval_profile
-    results = store.search_similar(query_vector, **search_kwargs)
+    if retrieval_mode == "dense" and hybrid_retriever is None:
+        query_vector = embedder.embed_query(query)
+        search_kwargs: dict[str, object] = {
+            "tenant_id": tenant,
+            "model_name": embedder.model_name,
+            "model_revision": embedder.model_revision,
+            "top_k": top_k,
+        }
+        if "retrieval_profile" in inspect.signature(store.search_similar).parameters:
+            search_kwargs["retrieval_profile"] = retrieval_profile
+        results = store.search_similar(query_vector, **search_kwargs)
+    else:
+        from app.retrieval.hybrid_retriever import HybridRetrievalConfig, HybridRetriever
+
+        active_retriever = (
+            hybrid_retriever
+            if hybrid_retriever is not None
+            else HybridRetriever(store, embedder)
+        )
+        cfg = HybridRetrievalConfig(
+            mode=retrieval_mode,  # type: ignore[arg-type]
+            top_k=top_k,
+            bm25_k=bm25_k,
+            dense_k=dense_k,
+            fused_k=fused_k,
+            rrf_k=rrf_k,
+            retrieval_profile=retrieval_profile or "default",
+        )
+        out = active_retriever.retrieve(query, tenant_id=tenant, config=cfg)
+        results = list(out.results)
+        diagnostics = out.diagnostics
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
     # Independent generation-boundary tenant check inside answer_from_results.
-    return answer_from_results(
+    ans = answer_from_results(
         query,
         results,
         llm_client,
@@ -338,6 +367,11 @@ def run_pgvector_rag(
         temperature=temperature,
         num_predict=num_predict,
     )
+    if diagnostics is not None:
+        from dataclasses import replace
+
+        return replace(ans, retrieval_diagnostics=diagnostics)
+    return ans
 
 
 def format_rag_answer(result: RAGAnswer) -> str:
@@ -384,10 +418,40 @@ def main() -> None:
     )
     parser.add_argument("--tenant-id", required=True, help="Required tenant identifier.")
     parser.add_argument("--database-url", help="PostgreSQL URL (defaults to DATABASE_URL).")
-    parser.add_argument("--ingest", type=Path, help="Optional folder of PDFs to ingest idempotently first.")
+    parser.add_argument("--ingest", type=Path, help="Optional file or folder to ingest idempotently first.")
     parser.add_argument("--query", help="Single user question to answer.")
     parser.add_argument("--demo", action="store_true", help="Run the 7 standard demo questions.")
     parser.add_argument("--top-k", type=int, default=3)
+    parser.add_argument(
+        "--retrieval-profile",
+        "--profile",
+        dest="retrieval_profile",
+        default="default",
+        help="Retrieval profile identifier (default: 'default').",
+    )
+    parser.add_argument(
+        "--chunking-strategy",
+        default="token",
+        choices=["fixed", "token", "recursive", "semantic"],
+        help="Chunking strategy for --ingest (default: 'token').",
+    )
+    parser.add_argument("--max-tokens", type=int, default=180)
+    parser.add_argument("--token-overlap", type=int, default=24)
+    parser.add_argument("--recursive", action="store_true", help="Traverse subdirectories during --ingest.")
+    parser.add_argument("--no-ocr", action="store_true", help="Disable OCR fallback during --ingest.")
+    parser.add_argument("--no-tables", action="store_true", help="Disable structured PDF table extraction.")
+    parser.add_argument("--ocr-lang", default="eng", help="Tesseract OCR language code.")
+    parser.add_argument(
+        "--retrieval-mode",
+        default="dense",
+        choices=["dense", "bm25", "hybrid", "hybrid_rerank"],
+        help="Retrieval mode (default: 'dense').",
+    )
+    parser.add_argument("--rrf-k", type=int, default=60)
+    parser.add_argument("--bm25-k", type=int, default=20)
+    parser.add_argument("--dense-k", type=int, default=20)
+    parser.add_argument("--fused-k", type=int, default=20)
+    parser.add_argument("--diagnostics", action="store_true", help="Print retrieval stage diagnostics.")
     parser.add_argument("--embedding-model", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--llm-model", default=DEFAULT_OLLAMA_MODEL)
     parser.add_argument("--ollama-url", default=None, help=f"Ollama endpoint (defaults to OLLAMA_BASE_URL or {DEFAULT_OLLAMA_BASE_URL}).")
@@ -416,15 +480,49 @@ def main() -> None:
         )
 
         if args.ingest:
-            pdf_paths = sorted(args.ingest.glob("*.pdf"))
-            if not pdf_paths:
-                raise SystemExit(f"No PDF files found in {args.ingest}")
-            for pdf_path in pdf_paths:
-                res = store.ingest_pdf(pdf_path, embedder, tenant_id=tenant)
+            from app.ingestion.batch_service import ingest_directory
+            from app.ingestion.chunkers import ChunkerConfig
+            from app.ingestion.document_loader import default_registry
+            from app.ingestion.ocr import OCRConfig
+
+            ocr_cfg = OCRConfig(enabled=not args.no_ocr, language=args.ocr_lang)
+            registry = default_registry(ocr_config=ocr_cfg, extract_tables=not args.no_tables)
+            chunk_cfg = ChunkerConfig(
+                strategy=args.chunking_strategy,
+                max_tokens=args.max_tokens,
+                token_overlap=args.token_overlap,
+            )
+            if args.ingest.is_file():
+                res = store.ingest_file(
+                    args.ingest,
+                    embedder,
+                    tenant_id=tenant,
+                    registry=registry,
+                    chunker_config=chunk_cfg,
+                    retrieval_profile=args.retrieval_profile,
+                )
                 print(
                     f"  [{res.status.upper()}] {res.document_name} "
                     f"| chunks={res.chunk_count} {f'({res.reason})' if res.reason else ''}"
                 )
+            elif args.ingest.is_dir():
+                summary = ingest_directory(
+                    args.ingest,
+                    store,
+                    embedder,
+                    tenant_id=tenant,
+                    recursive=args.recursive,
+                    registry=registry,
+                    chunker_config=chunk_cfg,
+                    retrieval_profile=args.retrieval_profile,
+                )
+                for item in summary.files:
+                    print(
+                        f"  [{item.status.upper()}] {item.file_name} | units={item.source_units} "
+                        f"| chunks={item.chunks} {f'({item.reason})' if item.reason else ''}"
+                    )
+            else:
+                raise SystemExit(f"Path not found: {args.ingest}")
 
         queries = [args.query] if args.query else list(DEMO_QUERIES)
         for query in queries:
@@ -435,10 +533,25 @@ def main() -> None:
                 store=store,
                 llm_client=llm_client,
                 top_k=args.top_k,
+                retrieval_profile=args.retrieval_profile,
+                retrieval_mode=args.retrieval_mode,
+                bm25_k=args.bm25_k,
+                dense_k=args.dense_k,
+                fused_k=args.fused_k,
+                rrf_k=args.rrf_k,
                 temperature=args.temperature,
             )
             print("=" * 72)
             print(format_rag_answer(rag_answer))
+            if args.diagnostics and rag_answer.retrieval_diagnostics is not None:
+                d = rag_answer.retrieval_diagnostics
+                print(
+                    f"Diagnostics: mode={d.mode} profile={d.retrieval_profile} "
+                    f"bm25={len(d.bm25_candidates)} ({d.bm25_ms:.1f}ms) "
+                    f"dense={len(d.dense_candidates)} ({d.dense_ms:.1f}ms) "
+                    f"fused={len(d.fused_candidates)} ({d.fusion_ms:.1f}ms) "
+                    f"rerank_ms={d.rerank_ms:.1f}ms fallback={d.fallback_used}"
+                )
     finally:
         conn.close()
 

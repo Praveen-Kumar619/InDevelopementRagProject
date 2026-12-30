@@ -1,0 +1,2 @@
+Disaster Recovery Plan — Part A: Database Recovery
+Primary PostgreSQL WAL archives replicate every 60 seconds to local NVMe snapshots (RPO-60S).

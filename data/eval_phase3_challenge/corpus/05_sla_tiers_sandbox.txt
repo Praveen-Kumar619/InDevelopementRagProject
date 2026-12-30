@@ -1,0 +1,2 @@
+Sandbox Environment SLA (Non-Production)
+Sandbox environments have no uptime SLA and reset every Sunday at 02:00 UTC.

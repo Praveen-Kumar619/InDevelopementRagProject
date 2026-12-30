@@ -91,8 +91,19 @@
 - **Tasks 7–10 — Token limits, tables, OCR safety, Ollama validation:** Enforced `max_tokens <= embedder.max_seq_length`, added single-row table splitting with original row numbers and 50%-area overlap filtering, pre-render PDF pixel budget checks, and Ollama port/UTF-8/`done` validation.
 - **Phase 2.1 Test Suite (111 unique tests, all passing):** 93 unit (`4.88s`), 4 embedding (`21.36s`), 1 OCR (`6.26s`), 11 PostgreSQL (`25.02s`), 2 Ollama/E2E (`70.53s`).
 
+## Completed Phase 3 (Advanced Hybrid Retrieval & Reranking — Milestones 1–7)
+- **Milestone 1 — Preliminary fixes:** Row-level table evidence matching (`benchmark.py`), `retrieval_profile` config consistency & incomplete-extraction exclusion (`pgvector_store.py`), and unified ingestion/profile CLI (`rag_pipeline.py`).
+- **Milestone 2 — BM25 sparse retrieval:** `bm25_search.py` (`rank-bm25==0.2.2`) with `BM25IndexManager` caching per `(tenant_id, retrieval_profile)`, compound identifier tokenization (`FIDO2`, `SEV-1`), and lifecycle hooks (`upsert_chunks`, `remove_document`, `invalidate`, `delete_document`).
+- **Milestones 3–5 — Standardized retrieval, RRF & Cross-Encoder:** Extended `SearchResult` with per-stage scores/ranks; implemented `reciprocal_rank_fusion(k=60)` (`fusion.py`), `CrossEncoderReranker` (`reranker.py`, `cross-encoder/ms-marco-MiniLM-L-6-v2` `rev=c5ee24cb16019beea0893ab7796b1df96625c6b8`) with RRF fallback, `HybridRetriever` (`dense`, `bm25`, `hybrid`, `hybrid_rerank`), and thin `LangChainRetrieverAdapter` (`hybrid_retriever.py`).
+- **Milestone 6 — End-to-end RAG integration:** Wired `HybridRetriever` + `RetrievalDiagnostics` into `run_pgvector_rag()` and CLI (`--retrieval-mode`, `--rrf-k`, `--diagnostics`).
+- **Milestone 7 — Retrieval ablation & scalability (`docs/phase3_benchmark_results.json`):**
+  - **Phase 2.1 Regression (19 eval queries):** `dense` Evidence Hit@1=`0.9474` / MRR@5=`0.9649` (`18.73 ms`); `bm25` `1.0000` / `1.0000` (`0.18 ms`); `hybrid` `0.9474` / `0.9737` (`17.41 ms`); `hybrid_rerank` `1.0000` / `1.0000` (`340.36 ms`, rerank `322.78 ms`).
+  - **Phase 3 Challenge (7 answerable + 1 unsupported):** All 4 modes achieved `1.0000` Doc/Evidence Hit@1 & MRR@5; `hybrid_rerank` scored the unsupported query `-9.2925`.
+  - **BM25 Scalability (100–2,000 synthetic chunks):** Build `1.68–34.72 ms`, mean query `0.257–5.148 ms`.
+- **Phase 3 Test Suite (119 unique tests, all passing):** 98 unit (`2.53s`), 4 embedding (`11.91s`), 1 OCR (`4.46s`), 1 reranker (`15.17s`), 13 PostgreSQL, 2 Ollama/E2E.
+
 ## Planned (not yet implemented)
-- Phase 3: BM25, hybrid search, RRF, cross-encoder reranking.
+- Phase 4+: LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
 - Phase 4+: LangChain, LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
 
 ## Known limitations

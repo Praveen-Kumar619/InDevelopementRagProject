@@ -65,6 +65,14 @@ class SearchResult:
     source_location: str | None = None
     section_title: str | None = None
     physical_page_number: int | None = None
+    retrieval_method: str = "dense"
+    retrieval_profile: str = "default"
+    dense_score: float | None = None
+    dense_rank: int | None = None
+    bm25_score: float | None = None
+    bm25_rank: int | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
 
 
 @dataclass(frozen=True)

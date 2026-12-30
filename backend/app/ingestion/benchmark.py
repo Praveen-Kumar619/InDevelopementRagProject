@@ -339,10 +339,16 @@ def validate_eval_dataset(
         row_ctx = _normalize_ws(q.expected_row_context) if q.expected_row_context else None
         matched_loc: str | None = None
         for unit in doc.units:
-            haystack = _normalize_ws(unit.text)
-            if needle in haystack and (row_ctx is None or row_ctx in haystack):
-                matched_loc = unit.source_location.label
-                break
+            if row_ctx is not None:
+                lines = [ln for ln in unit.text.splitlines() if ln.strip()]
+                if any(row_ctx in _normalize_ws(ln) and needle in _normalize_ws(ln) for ln in lines):
+                    matched_loc = unit.source_location.label
+                    break
+            else:
+                haystack = _normalize_ws(unit.text)
+                if needle in haystack:
+                    matched_loc = unit.source_location.label
+                    break
         if matched_loc is None:
             errors.append(
                 f"{q.question_id}: expected evidence '{q.expected_substring}'"
@@ -364,17 +370,22 @@ def validate_eval_dataset(
 
 
 def is_evidence_hit(hit: SearchResult, q: EvalQuestion) -> bool:
-    """Return True iff `hit` is from the expected document and contains the expected evidence."""
+    """Return True iff `hit` is from the expected document and contains the expected evidence.
+
+    When `q.expected_row_context` is specified, both the row context and the
+    expected answer substring must appear in the same row/line so cross-row
+    false positives are rejected.
+    """
     if not q.answerable or not q.expected_document or not q.expected_substring:
         return False
     if hit.document_name != q.expected_document:
         return False
-    haystack = _normalize_ws(hit.text)
-    if _normalize_ws(q.expected_substring) not in haystack:
-        return False
-    if q.expected_row_context and _normalize_ws(q.expected_row_context) not in haystack:
-        return False
-    return True
+    needle = _normalize_ws(q.expected_substring)
+    if q.expected_row_context:
+        row_ctx = _normalize_ws(q.expected_row_context)
+        lines = [ln for ln in hit.text.splitlines() if ln.strip()]
+        return any(row_ctx in _normalize_ws(ln) and needle in _normalize_ws(ln) for ln in lines)
+    return needle in _normalize_ws(hit.text)
 
 
 def score_retrieval_results(

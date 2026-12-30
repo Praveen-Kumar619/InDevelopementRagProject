@@ -1,0 +1,4 @@
+Production Error Code Runbook (Active 2026)
+Code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.
+Code ERR-OLL-504 indicates local Ollama inference timed out after 120 seconds.
+Code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.

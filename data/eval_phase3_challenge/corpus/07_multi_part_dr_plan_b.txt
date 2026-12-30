@@ -1,0 +1,2 @@
+Disaster Recovery Plan — Part B: Failover Verification
+Failover drills must complete full service restoration within 20 minutes (RTO-20M).
