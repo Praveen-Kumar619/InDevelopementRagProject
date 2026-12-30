@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -45,7 +46,7 @@ class HybridRetrievalConfig:
 
 @dataclass(frozen=True)
 class RetrievalDiagnostics:
-    """Per-stage retrieval diagnostics without leaking unauthorized data."""
+    """Per-stage retrieval diagnostics without leaking unauthorized data or credentials."""
 
     mode: str
     retrieval_profile: str
@@ -57,21 +58,41 @@ class RetrievalDiagnostics:
     dense_ms: float = 0.0
     fusion_ms: float = 0.0
     rerank_ms: float = 0.0
+    reranker_init_ms: float = 0.0
     total_ms: float = 0.0
+    bm25_count: int = 0
+    dense_count: int = 0
+    fused_count: int = 0
+    returned_count: int = 0
+    cache_hit: bool | None = None
+    corpus_revision: int | None = None
+    reranker_truncated_pairs: int = 0
     fallback_used: bool = False
     fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)
 class HybridRetrievalOutput:
-    """Final ranked chunks plus optional stage diagnostics."""
+    """Final ranked chunks plus stage diagnostics."""
 
     results: tuple[SearchResult, ...]
     diagnostics: RetrievalDiagnostics
 
 
 class HybridRetriever:
-    """Tenant- and profile-scoped retriever supporting dense, BM25, hybrid, and reranking."""
+    """Tenant- and profile-scoped retriever supporting dense, BM25, hybrid, and reranking.
+
+    Lifecycle & reuse:
+    - Owns or receives a reusable `BM25IndexManager` and lazily constructed
+      `CrossEncoderReranker` shared across multiple queries.
+    - Dense-only, BM25-only, and non-reranked hybrid queries never instantiate
+      or load the cross-encoder model.
+    - Model initialization is protected by a lock so concurrent first-use
+      requests do not construct multiple reranker instances.
+    - Use `with_store(new_store)` when replacing a database connection so cached
+      models and revision-validated BM25 indexes remain reusable without holding
+      a stale/closed connection.
+    """
 
     def __init__(
         self,
@@ -80,11 +101,47 @@ class HybridRetriever:
         *,
         bm25_manager: BM25IndexManager | None = None,
         reranker: CrossEncoderReranker | None = None,
+        reranker_factory: Callable[[], CrossEncoderReranker] | None = None,
+        reranker_fallback_on_error: bool = True,
     ) -> None:
         self.store = store
         self.embedder = embedder
         self.bm25_manager = bm25_manager if bm25_manager is not None else BM25IndexManager()
-        self.reranker = reranker
+        self._reranker: CrossEncoderReranker | None = reranker
+        self._reranker_factory = reranker_factory
+        self._reranker_fallback_on_error = reranker_fallback_on_error
+        self._reranker_lock = threading.Lock()
+
+    @property
+    def reranker(self) -> CrossEncoderReranker | None:
+        return self._reranker
+
+    def get_reranker(self) -> CrossEncoderReranker:
+        """Return the shared reranker instance, constructing it lazily at most once."""
+        if self._reranker is not None:
+            return self._reranker
+        with self._reranker_lock:
+            if self._reranker is None:
+                if self._reranker_factory is not None:
+                    self._reranker = self._reranker_factory()
+                else:
+                    self._reranker = CrossEncoderReranker(
+                        offline_mode=self.embedder.offline_mode,
+                        fallback_on_error=self._reranker_fallback_on_error,
+                    )
+            return self._reranker
+
+    def with_store(self, store: PgVectorStore) -> HybridRetriever:
+        """Return a retriever sharing the same embedder, BM25 manager, and reranker with a new store."""
+        clone = HybridRetriever(
+            store,
+            self.embedder,
+            bm25_manager=self.bm25_manager,
+            reranker=self._reranker,
+            reranker_factory=self._reranker_factory,
+            reranker_fallback_on_error=self._reranker_fallback_on_error,
+        )
+        return clone
 
     def retrieve(
         self,
@@ -93,7 +150,7 @@ class HybridRetriever:
         tenant_id: str,
         config: HybridRetrievalConfig | None = None,
     ) -> HybridRetrievalOutput:
-        """Execute the configured retrieval pipeline with tenant & profile isolation."""
+        """Execute the configured retrieval pipeline with aligned tenant & profile scope."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("query must be a non-empty string.")
         tenant = require_tenant_id(tenant_id)
@@ -104,18 +161,25 @@ class HybridRetriever:
         bm25_results: list[SearchResult] = []
         dense_results: list[SearchResult] = []
         fused_results: list[SearchResult] = []
-        bm25_ms = dense_ms = fusion_ms = rerank_ms = 0.0
+        bm25_ms = dense_ms = fusion_ms = rerank_ms = reranker_init_ms = 0.0
+        cache_hit: bool | None = None
+        corpus_revision: int | None = None
+        reranker_truncated_pairs = 0
         fallback_used = False
         fallback_reason: str | None = None
 
         if cfg.mode in ("bm25", "hybrid", "hybrid_rerank"):
             t0 = time.perf_counter()
-            bm25_index = self.bm25_manager.get_or_build(
+            bm25_index, cache_hit = self.bm25_manager.get_or_build_with_status(
                 self.store,
                 tenant_id=tenant,
                 retrieval_profile=profile,
                 include_incomplete=cfg.include_incomplete,
+                model_name=self.embedder.model_name,
+                model_revision=self.embedder.model_revision,
+                strict_profile=cfg.strict_profile,
             )
+            corpus_revision = bm25_index.corpus_revision
             limit = cfg.top_k if cfg.mode == "bm25" else cfg.bm25_k
             bm25_results = bm25_index.search(query, top_k=limit)
             bm25_ms = (time.perf_counter() - t0) * 1000.0
@@ -155,13 +219,11 @@ class HybridRetriever:
                 final_results = tuple(fused_results[: cfg.top_k])
             else:
                 t0 = time.perf_counter()
-                active_reranker = (
-                    self.reranker
-                    if self.reranker is not None
-                    else CrossEncoderReranker(offline_mode=self.embedder.offline_mode)
-                )
+                active_reranker = self.get_reranker()
                 rerank_out = active_reranker.rerank(query, fused_results, top_k=cfg.top_k)
                 rerank_ms = (time.perf_counter() - t0) * 1000.0
+                reranker_init_ms = rerank_out.init_ms
+                reranker_truncated_pairs = rerank_out.truncated_pairs
                 final_results = rerank_out.results
                 fallback_used = rerank_out.fallback_used
                 fallback_reason = rerank_out.error
@@ -178,7 +240,15 @@ class HybridRetriever:
             dense_ms=dense_ms,
             fusion_ms=fusion_ms,
             rerank_ms=rerank_ms,
+            reranker_init_ms=reranker_init_ms,
             total_ms=total_ms,
+            bm25_count=len(bm25_results),
+            dense_count=len(dense_results),
+            fused_count=len(fused_results),
+            returned_count=len(final_results),
+            cache_hit=cache_hit,
+            corpus_revision=corpus_revision,
+            reranker_truncated_pairs=reranker_truncated_pairs,
             fallback_used=fallback_used,
             fallback_reason=fallback_reason,
         )
@@ -186,7 +256,12 @@ class HybridRetriever:
 
 
 class LangChainRetrieverAdapter:
-    """Thin adapter exposing `HybridRetriever` via LangChain-compatible `invoke()` / `get_relevant_documents()`."""
+    """Lightweight dict-returning compatibility wrapper around `HybridRetriever`.
+
+    Note: this adapter returns plain `{page_content, metadata}` dictionaries, not
+    actual `langchain_core.documents.Document` objects. Genuine LangChain/LangGraph
+    integration is planned for Phase 4.
+    """
 
     def __init__(
         self,
@@ -200,7 +275,7 @@ class LangChainRetrieverAdapter:
         self.config = config or HybridRetrievalConfig()
 
     def get_relevant_documents(self, query: str) -> list[dict[str, Any]]:
-        """Return retrieved documents with metadata dicts compatible with LangChain Document fields."""
+        """Return retrieved documents as dicts shaped like LangChain Document fields."""
         out = self.retriever.retrieve(query, tenant_id=self.tenant_id, config=self.config)
         return [
             {

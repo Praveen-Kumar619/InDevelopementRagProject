@@ -112,3 +112,61 @@ CREATE INDEX IF NOT EXISTS idx_chunks_tenant_profile_model
 
 CREATE INDEX IF NOT EXISTS idx_chunks_document
     ON chunks (tenant_id, document_id, document_version);
+
+-- Phase 3.1: Transactional corpus revision tracking for coherent BM25 cache invalidation.
+CREATE TABLE IF NOT EXISTS corpus_revisions (
+    tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0),
+    retrieval_profile TEXT NOT NULL CHECK (length(btrim(retrieval_profile)) > 0),
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, retrieval_profile)
+);
+
+CREATE OR REPLACE FUNCTION bump_corpus_revision(p_tenant_id TEXT, p_retrieval_profile TEXT)
+RETURNS VOID AS $$
+BEGIN
+    IF p_tenant_id IS NULL OR length(btrim(p_tenant_id)) = 0 THEN
+        RETURN;
+    END IF;
+    IF p_retrieval_profile IS NULL OR length(btrim(p_retrieval_profile)) = 0 THEN
+        RETURN;
+    END IF;
+    INSERT INTO corpus_revisions (tenant_id, retrieval_profile, revision, updated_at)
+    VALUES (p_tenant_id, p_retrieval_profile, 1, NOW())
+    ON CONFLICT (tenant_id, retrieval_profile)
+    DO UPDATE SET
+        revision = corpus_revisions.revision + 1,
+        updated_at = NOW();
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION trg_bump_corpus_revision()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        PERFORM bump_corpus_revision(NEW.tenant_id, NEW.retrieval_profile);
+        RETURN NEW;
+    ELSIF TG_OP = 'DELETE' THEN
+        PERFORM bump_corpus_revision(OLD.tenant_id, OLD.retrieval_profile);
+        RETURN OLD;
+    ELSIF TG_OP = 'UPDATE' THEN
+        PERFORM bump_corpus_revision(OLD.tenant_id, OLD.retrieval_profile);
+        IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+           OR NEW.retrieval_profile IS DISTINCT FROM OLD.retrieval_profile THEN
+            PERFORM bump_corpus_revision(NEW.tenant_id, NEW.retrieval_profile);
+        END IF;
+        RETURN NEW;
+    END IF;
+    RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_documents_corpus_revision ON documents;
+CREATE TRIGGER trg_documents_corpus_revision
+    AFTER INSERT OR UPDATE OR DELETE ON documents
+    FOR EACH ROW EXECUTE FUNCTION trg_bump_corpus_revision();
+
+DROP TRIGGER IF EXISTS trg_chunks_corpus_revision ON chunks;
+CREATE TRIGGER trg_chunks_corpus_revision
+    AFTER INSERT OR UPDATE OR DELETE ON chunks
+    FOR EACH ROW EXECUTE FUNCTION trg_bump_corpus_revision();

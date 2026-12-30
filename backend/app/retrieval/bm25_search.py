@@ -1,4 +1,4 @@
-"""Tenant- and profile-scoped BM25 sparse retrieval with cached index lifecycle."""
+"""Tenant- and profile-scoped BM25 sparse retrieval with revision-validated caching."""
 
 from __future__ import annotations
 
@@ -13,14 +13,19 @@ from rank_bm25 import BM25Okapi
 from app.retrieval.vector_search import SearchResult
 from app.storage.pgvector_store import TenantIsolationError, require_tenant_id
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
+# Unicode-aware token pattern preserving compound technical identifiers
+# (e.g. 'sev-1', 'err-pgv-409', 'fido2', 'tls-1.3-strict', accented letters).
+_TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
+
+BM25CacheKey = tuple[str, str, bool, str, str, bool]
 
 
 def tokenize_bm25(text: str) -> list[str]:
     """Tokenize text consistently for BM25 indexing and querying.
 
-    Preserves compound technical identifiers (e.g. 'sev-1', 'fido2', 'soc2')
-    and also emits sub-tokens on '-'/'_' so both exact and component matches work.
+    Supports Unicode letters and digits while preserving compound technical
+    identifiers (e.g. 'sev-1', 'fido2', 'soc2', 'err-pgv-409') and emitting
+    sub-tokens split on '-'/'_' so both exact and component matches work.
     """
     if not isinstance(text, str) or not text.strip():
         return []
@@ -55,11 +60,10 @@ class BM25ChunkRecord:
 
 
 class BM25Index:
-    """In-memory Okapi BM25 index strictly scoped to one (tenant_id, retrieval_profile).
+    """In-memory Okapi BM25 index strictly scoped to one corpus eligibility configuration.
 
-    Note on scalability: `BM25Okapi` keeps tokenized corpus term-frequencies in RAM per
-    process. Suitable for thousands of chunks on a single node; for >50k documents or
-    multi-worker deployments, Phase 8+ can swap in a shared inverted index / Tantivy.
+    Duplicate chunk_ids are explicitly rejected at construction time.
+    Tokenless corpora (empty or punctuation-only) construct safely without crashing.
     """
 
     def __init__(
@@ -68,9 +72,21 @@ class BM25Index:
         *,
         tenant_id: str,
         retrieval_profile: str = "default",
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
+        corpus_revision: int | None = None,
     ) -> None:
         self.tenant_id = require_tenant_id(tenant_id)
         self.retrieval_profile = retrieval_profile.strip() or "default"
+        self.include_incomplete = bool(include_incomplete)
+        self.model_name = model_name.strip() if model_name and model_name.strip() else None
+        self.model_revision = (
+            model_revision.strip() if model_revision and model_revision.strip() else None
+        )
+        self.strict_profile = bool(strict_profile)
+        self.corpus_revision = corpus_revision
 
         seen_ids: set[str] = set()
         validated: list[BM25ChunkRecord] = []
@@ -95,7 +111,8 @@ class BM25Index:
         self._chunks: tuple[BM25ChunkRecord, ...] = tuple(validated)
         self._tokenized: list[list[str]] = tokenized
         self._token_sets: tuple[frozenset[str], ...] = tuple(frozenset(t) for t in tokenized)
-        self._bm25: BM25Okapi | None = BM25Okapi(tokenized) if validated else None
+        has_any_tokens = any(tokenized)
+        self._bm25: BM25Okapi | None = BM25Okapi(tokenized) if has_any_tokens else None
 
     @property
     def size(self) -> int:
@@ -105,8 +122,19 @@ class BM25Index:
     def chunks(self) -> tuple[BM25ChunkRecord, ...]:
         return self._chunks
 
+    @property
+    def cache_key(self) -> BM25CacheKey:
+        return make_bm25_cache_key(
+            tenant_id=self.tenant_id,
+            retrieval_profile=self.retrieval_profile,
+            include_incomplete=self.include_incomplete,
+            model_name=self.model_name,
+            model_revision=self.model_revision,
+            strict_profile=self.strict_profile,
+        )
+
     def search(self, query: str, *, top_k: int = 20) -> list[SearchResult]:
-        """Return top-k lexical matches with positive BM25 scores."""
+        """Return top-k lexical matches with deterministic ordering."""
         if top_k < 1:
             raise ValueError("top_k must be >= 1.")
         if self._bm25 is None or not self._chunks:
@@ -159,34 +187,112 @@ class BM25Index:
         return results
 
 
+def make_bm25_cache_key(
+    *,
+    tenant_id: str,
+    retrieval_profile: str = "default",
+    include_incomplete: bool = False,
+    model_name: str | None = None,
+    model_revision: str | None = None,
+    strict_profile: bool = True,
+) -> BM25CacheKey:
+    """Build a canonical cache key covering every corpus eligibility setting."""
+    return (
+        require_tenant_id(tenant_id),
+        retrieval_profile.strip() or "default",
+        bool(include_incomplete),
+        model_name.strip() if model_name and model_name.strip() else "",
+        model_revision.strip() if model_revision and model_revision.strip() else "",
+        bool(strict_profile),
+    )
+
+
 class BM25IndexManager:
-    """Process-local cache & lifecycle manager for tenant/profile-scoped BM25 indexes."""
+    """Thread-safe cache manager with database-backed corpus revision validation.
+
+    Concurrency guarantees:
+    - Each cached BM25Index is immutable; in-flight queries reading an already
+      returned snapshot continue to see a consistent view without mutation.
+    - When building from PostgreSQL via `load_bm25_snapshot()`, the revision and
+      chunks are fetched from a single REPEATABLE READ snapshot outside the lock.
+    - Publishing a freshly built index checks under `self._lock` that no strictly
+      newer revision is already cached, preventing slow stale builds from
+      overwriting newer snapshots.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._indexes: dict[tuple[str, str], BM25Index] = {}
+        self._indexes: dict[BM25CacheKey, BM25Index] = {}
+        self._build_counts: dict[BM25CacheKey, int] = {}
 
-    def get(self, tenant_id: str, retrieval_profile: str = "default") -> BM25Index | None:
-        key = (require_tenant_id(tenant_id), retrieval_profile.strip() or "default")
+    def get(
+        self,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+        *,
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
+    ) -> BM25Index | None:
+        key = make_bm25_cache_key(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
         with self._lock:
             return self._indexes.get(key)
 
     def put(self, index: BM25Index) -> BM25Index:
-        key = (index.tenant_id, index.retrieval_profile)
+        key = index.cache_key
         with self._lock:
             self._indexes[key] = index
         return index
 
-    def invalidate(self, tenant_id: str, retrieval_profile: str | None = None) -> None:
-        """Invalidate cached index for a tenant (and optionally a specific profile)."""
-        tenant = require_tenant_id(tenant_id)
+    def build_count(
+        self,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+        *,
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
+    ) -> int:
+        key = make_bm25_cache_key(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
         with self._lock:
-            if retrieval_profile is None:
-                keys = [k for k in self._indexes if k[0] == tenant]
-                for k in keys:
-                    del self._indexes[k]
-            else:
-                self._indexes.pop((tenant, retrieval_profile.strip() or "default"), None)
+            return self._build_counts.get(key, 0)
+
+    def invalidate(
+        self,
+        tenant_id: str,
+        retrieval_profile: str | None = None,
+    ) -> None:
+        """Invalidate cached indexes for a tenant (and optionally a specific profile)."""
+        tenant = require_tenant_id(tenant_id)
+        target_profile = (
+            retrieval_profile.strip() or "default"
+            if retrieval_profile is not None
+            else None
+        )
+        with self._lock:
+            keys = [
+                k
+                for k in self._indexes
+                if k[0] == tenant and (target_profile is None or k[1] == target_profile)
+            ]
+            for k in keys:
+                del self._indexes[k]
 
     def upsert_chunks(
         self,
@@ -194,21 +300,38 @@ class BM25IndexManager:
         *,
         tenant_id: str,
         retrieval_profile: str = "default",
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
     ) -> BM25Index:
         """Add or replace chunks by chunk_id and rebuild the scoped index."""
-        tenant = require_tenant_id(tenant_id)
-        profile = retrieval_profile.strip() or "default"
+        key = make_bm25_cache_key(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
         with self._lock:
-            existing = self._indexes.get((tenant, profile))
+            existing = self._indexes.get(key)
             by_id: dict[str, BM25ChunkRecord] = (
                 {c.chunk_id: c for c in existing.chunks} if existing is not None else {}
             )
             for c in new_chunks:
                 by_id[c.chunk_id] = c
             updated = BM25Index(
-                list(by_id.values()), tenant_id=tenant, retrieval_profile=profile
+                list(by_id.values()),
+                tenant_id=key[0],
+                retrieval_profile=key[1],
+                include_incomplete=key[2],
+                model_name=key[3] or None,
+                model_revision=key[4] or None,
+                strict_profile=key[5],
+                corpus_revision=existing.corpus_revision if existing is not None else None,
             )
-            self._indexes[(tenant, profile)] = updated
+            self._indexes[key] = updated
             return updated
 
     def remove_document(
@@ -218,12 +341,22 @@ class BM25IndexManager:
         tenant_id: str,
         retrieval_profile: str = "default",
         document_version: int | None = None,
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
     ) -> BM25Index | None:
         """Remove all chunks belonging to a document (or specific version) from cache."""
-        tenant = require_tenant_id(tenant_id)
-        profile = retrieval_profile.strip() or "default"
+        key = make_bm25_cache_key(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
         with self._lock:
-            existing = self._indexes.get((tenant, profile))
+            existing = self._indexes.get(key)
             if existing is None:
                 return None
             remaining = [
@@ -234,9 +367,111 @@ class BM25IndexManager:
                     and (document_version is None or c.document_version == document_version)
                 )
             ]
-            updated = BM25Index(remaining, tenant_id=tenant, retrieval_profile=profile)
-            self._indexes[(tenant, profile)] = updated
+            updated = BM25Index(
+                remaining,
+                tenant_id=key[0],
+                retrieval_profile=key[1],
+                include_incomplete=key[2],
+                model_name=key[3] or None,
+                model_revision=key[4] or None,
+                strict_profile=key[5],
+                corpus_revision=existing.corpus_revision,
+            )
+            self._indexes[key] = updated
             return updated
+
+    def get_or_build_with_status(
+        self,
+        store: Any,
+        *,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
+    ) -> tuple[BM25Index, bool]:
+        """Return `(BM25Index, cache_hit)` synchronized with committed DB corpus revision."""
+        key = make_bm25_cache_key(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
+        tenant, profile, inc_incomplete, m_name, m_rev, strict = key
+        clean_model = m_name or None
+        clean_rev = m_rev or None
+
+        has_revisions = hasattr(store, "get_corpus_revision") and hasattr(
+            store, "load_bm25_snapshot"
+        )
+        if has_revisions:
+            current_rev = int(
+                store.get_corpus_revision(
+                    tenant_id=tenant, retrieval_profile=profile
+                )
+            )
+            with self._lock:
+                cached = self._indexes.get(key)
+                if cached is not None and cached.corpus_revision == current_rev:
+                    return cached, True
+
+            snapshot_rev, records = store.load_bm25_snapshot(
+                tenant_id=tenant,
+                retrieval_profile=profile,
+                include_incomplete=inc_incomplete,
+                model_name=clean_model,
+                model_revision=clean_rev,
+                strict_profile=strict,
+            )
+            snapshot_rev = int(snapshot_rev)
+            built = BM25Index(
+                records,
+                tenant_id=tenant,
+                retrieval_profile=profile,
+                include_incomplete=inc_incomplete,
+                model_name=clean_model,
+                model_revision=clean_rev,
+                strict_profile=strict,
+                corpus_revision=snapshot_rev,
+            )
+            with self._lock:
+                self._build_counts[key] = self._build_counts.get(key, 0) + 1
+                existing = self._indexes.get(key)
+                if existing is not None and existing.corpus_revision is not None:
+                    if existing.corpus_revision > snapshot_rev:
+                        # A strictly newer committed snapshot was published while we built;
+                        # never overwrite it with a stale build.
+                        return existing, False
+                self._indexes[key] = built
+                return built, False
+
+        # Fallback for lightweight test fakes without corpus_revisions support.
+        with self._lock:
+            cached = self._indexes.get(key)
+            if cached is not None:
+                return cached, True
+        records = store.load_bm25_chunks(
+            tenant_id=tenant,
+            retrieval_profile=profile,
+            include_incomplete=inc_incomplete,
+        )
+        built = BM25Index(
+            records,
+            tenant_id=tenant,
+            retrieval_profile=profile,
+            include_incomplete=inc_incomplete,
+            model_name=clean_model,
+            model_revision=clean_rev,
+            strict_profile=strict,
+            corpus_revision=None,
+        )
+        with self._lock:
+            self._build_counts[key] = self._build_counts.get(key, 0) + 1
+            self._indexes[key] = built
+        return built, False
 
     def get_or_build(
         self,
@@ -245,18 +480,18 @@ class BM25IndexManager:
         tenant_id: str,
         retrieval_profile: str = "default",
         include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
     ) -> BM25Index:
-        """Return cached BM25Index or build it once from `store.load_bm25_chunks()`."""
-        tenant = require_tenant_id(tenant_id)
-        profile = retrieval_profile.strip() or "default"
-        cached = self.get(tenant, profile)
-        if cached is not None:
-            return cached
-        records = store.load_bm25_chunks(
-            tenant_id=tenant,
-            retrieval_profile=profile,
+        """Return cached BM25Index (if revision matches) or rebuild from `store`."""
+        idx, _ = self.get_or_build_with_status(
+            store,
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
             include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
         )
-        return self.put(
-            BM25Index(records, tenant_id=tenant, retrieval_profile=profile)
-        )
+        return idx

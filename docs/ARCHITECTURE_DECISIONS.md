@@ -159,3 +159,36 @@
     Document-level Hit@K / MRR@K (deduplicated by `document_name`) is reported separately from
     Evidence-level Hit@K / MRR@K (requiring `expected_substring` and `expected_row_context` in
     the retrieved chunk). Ground-truth validation (`validate_eval_dataset()`) runs before scoring.
+41. **Database-backed corpus revisions for BM25 cache invalidation (Phase 3.1, migration `007`):**
+    Instead of TTL-based expiry (which can serve deleted documents) or fragile caller-side
+    invalidation hooks, `corpus_revisions(tenant_id, retrieval_profile, revision)` is incremented
+    transactionally by PostgreSQL triggers on `documents` and `chunks`. Rollbacks automatically
+    revert revision bumps, duplicate skipped ingestions do not advance revisions, and separate
+    DB connections stay coherent. `load_bm25_snapshot()` reads `(revision, chunks)` in one
+    `REPEATABLE READ` snapshot and `BM25IndexManager` refuses to overwrite a strictly newer
+    cached revision with a slow stale build.
+42. **Lazy thread-safe reranker reuse & connection-decoupled services (Phase 3.1):**
+    `HybridRetriever` owns a reusable `BM25IndexManager` and lazily constructs one
+    `CrossEncoderReranker` (via `_reranker_lock`) only for `hybrid_rerank` with non-empty fused
+    candidates. `CrossEncoderReranker.load()` is double-checked locked so concurrent first-use
+    calls load the model once. Neither `BM25IndexManager` nor `CrossEncoderReranker` stores a
+    DB connection; `HybridRetriever.with_store()` enables safe connection replacement.
+43. **Aligned sparse/dense eligibility & expanded BM25 cache key (Phase 3.1):**
+    BM25 loading runs `_assert_profile_consistent()` and (when model identity is supplied, as
+    in `HybridRetriever`) filters by `model_name` and `model_revision` so sparse and dense
+    retrieval share an equivalent eligible corpus. Cache keys include
+    `(tenant_id, retrieval_profile, include_incomplete, model_name, model_revision, strict_profile)`
+    so permissive queries can never contaminate stricter queries.
+44. **Strict per-method RRF deduplication & metadata validation (Phase 3.1):**
+    `reciprocal_rank_fusion()` keeps only the best (lowest) valid integer rank >= 1 per
+    `chunk_id` within each individual ranked list, rejects non-finite scores, and rejects
+    conflicting `tenant_id`, `document_id`, `document_version`, or `retrieval_profile` metadata.
+45. **Cross-encoder output validation & truncation transparency (Phase 3.1):**
+    `CrossEncoderReranker` rejects wrong counts, invalid shapes, `NaN`/`inf`, and ragged
+    outputs, preserving configurable RRF fallback without fabricating scores. Pairs exceeding
+    `max_length=512` tokens are counted and exposed via `RerankOutput.truncated_pairs` and
+    `RetrievalDiagnostics`.
+46. **Unicode-aware BM25 tokenization & tokenless-corpus guard (Phase 3.1):**
+    `tokenize_bm25()` uses Unicode word characters while preserving compound technical
+    identifiers (`SEV-1`, `ERR-PGV-409`) and sub-tokens. Corpora with zero indexable tokens skip
+    `BM25Okapi` initialization to avoid division-by-zero crashes.

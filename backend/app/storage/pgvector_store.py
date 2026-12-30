@@ -753,24 +753,35 @@ class PgVectorStore:
         *,
         tenant_id: str,
         retrieval_profile: str,
-        model_name: str,
-        model_revision: str,
+        model_name: str | None = None,
+        model_revision: str | None = None,
         include_incomplete: bool = False,
     ) -> None:
         """Ensure a retrieval_profile does not silently mix incompatible configs or duplicate extractions."""
         status_clause = "" if include_incomplete else "AND extraction_status = 'complete'"
+        model_clauses: list[str] = []
+        params: list[Any] = [tenant_id, retrieval_profile]
+        if model_name is not None:
+            model_clauses.append("AND model_name = %s")
+            params.append(model_name)
+        if model_revision is not None:
+            model_clauses.append("AND model_revision = %s")
+            params.append(model_revision)
+        model_sql = " ".join(model_clauses)
+
+        # When model_name/revision are not explicitly filtered (standalone BM25),
+        # ensure the profile does not mix multiple embedding models or revisions either.
+        distinct_expr = (
+            "(chunk_size, chunk_overlap, chunking_strategy, chunking_config_hash)"
+            if model_name is not None and model_revision is not None
+            else "(COALESCE(model_name, ''), COALESCE(model_revision, ''), chunk_size, chunk_overlap, chunking_strategy, chunking_config_hash)"
+        )
         sql_chunk_cfg = f"""
-            SELECT COUNT(DISTINCT (
-                chunk_size,
-                chunk_overlap,
-                chunking_strategy,
-                chunking_config_hash
-            ))
+            SELECT COUNT(DISTINCT {distinct_expr})
             FROM documents
             WHERE tenant_id = %s
               AND retrieval_profile = %s
-              AND model_name = %s
-              AND model_revision = %s
+              {model_sql}
               {status_clause};
         """
         sql_dup_extract = f"""
@@ -779,21 +790,19 @@ class PgVectorStore:
                 FROM documents
                 WHERE tenant_id = %s
                   AND retrieval_profile = %s
-                  AND model_name = %s
-                  AND model_revision = %s
+                  {model_sql}
                   {status_clause}
                 GROUP BY content_hash
                 HAVING COUNT(DISTINCT extraction_config_hash) > 1
             ) dup;
         """
-        params = (tenant_id, retrieval_profile, model_name, model_revision)
         with self._conn.cursor() as cur:
-            cur.execute(sql_chunk_cfg, params)
+            cur.execute(sql_chunk_cfg, tuple(params))
             row1 = cur.fetchone()
             if not row1 or not isinstance(row1[0], int):
                 return
             distinct_chunk_configs = int(row1[0])
-            cur.execute(sql_dup_extract, params)
+            cur.execute(sql_dup_extract, tuple(params))
             row2 = cur.fetchone()
             dup_extracts = int(row2[0]) if row2 and isinstance(row2[0], int) else 0
         if distinct_chunk_configs > 1 or dup_extracts > 0:
@@ -801,6 +810,30 @@ class PgVectorStore:
                 f"Incompatible indexing configurations detected under tenant='{tenant_id}', "
                 f"retrieval_profile='{retrieval_profile}'. Use a dedicated retrieval_profile per configuration."
             )
+
+    def get_corpus_revision(
+        self,
+        *,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+    ) -> int:
+        """Return the committed corpus revision for (tenant_id, retrieval_profile).
+
+        Returns 0 if no corpus mutation has ever been recorded for this scope.
+        """
+        tenant = require_tenant_id(tenant_id)
+        profile = retrieval_profile.strip() or "default"
+        with self._conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT revision
+                FROM corpus_revisions
+                WHERE tenant_id = %s AND retrieval_profile = %s;
+                """,
+                (tenant, profile),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row is not None else 0
 
     def search_similar(
         self,
@@ -910,13 +943,58 @@ class PgVectorStore:
         tenant_id: str,
         retrieval_profile: str = "default",
         include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
     ) -> list[Any]:
-        """Load tenant- and profile-scoped chunks for BM25 index construction."""
+        """Load tenant- and profile-scoped chunks for BM25 index construction.
+
+        Applies the same corpus eligibility and profile consistency rules as dense retrieval.
+        """
+        _, records = self.load_bm25_snapshot(
+            tenant_id=tenant_id,
+            retrieval_profile=retrieval_profile,
+            include_incomplete=include_incomplete,
+            model_name=model_name,
+            model_revision=model_revision,
+            strict_profile=strict_profile,
+        )
+        return records
+
+    def load_bm25_snapshot(
+        self,
+        *,
+        tenant_id: str,
+        retrieval_profile: str = "default",
+        include_incomplete: bool = False,
+        model_name: str | None = None,
+        model_revision: str | None = None,
+        strict_profile: bool = True,
+    ) -> tuple[int, list[Any]]:
+        """Atomically read `(corpus_revision, eligible_chunks)` from one MVCC snapshot."""
         from app.retrieval.bm25_search import BM25ChunkRecord
 
         tenant = require_tenant_id(tenant_id)
         profile = retrieval_profile.strip() or "default"
+        clean_model = model_name.strip() if model_name and model_name.strip() else None
+        clean_rev = model_revision.strip() if model_revision and model_revision.strip() else None
+
+        if clean_model is not None and clean_rev is None:
+            raise EmbeddingCompatibilityError(
+                f"A verified model_revision is required when scoping BM25 to '{clean_model}'."
+            )
+
         status_clause = "" if include_incomplete else "AND d.extraction_status = 'complete'"
+        model_clauses: list[str] = []
+        params: list[Any] = [tenant, profile]
+        if clean_model is not None:
+            model_clauses.append("AND c.model_name = %s")
+            params.append(clean_model)
+        if clean_rev is not None:
+            model_clauses.append("AND c.model_revision = %s")
+            params.append(clean_rev)
+        model_sql = " ".join(model_clauses)
+
         sql = f"""
             SELECT
                 c.chunk_id,
@@ -939,14 +1017,39 @@ class PgVectorStore:
              AND d.document_version = c.document_version
             WHERE c.tenant_id = %s
               AND c.retrieval_profile = %s
+              {model_sql}
               {status_clause}
               AND c.truncated = FALSE
             ORDER BY c.chunk_id ASC;
         """
-        with self._conn.cursor() as cur:
-            cur.execute(sql, (tenant, profile))
-            rows = cur.fetchall()
-        return [
+
+        with self._conn.transaction():
+            with self._conn.cursor() as cur:
+                cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")
+                cur.execute(
+                    """
+                    SELECT revision
+                    FROM corpus_revisions
+                    WHERE tenant_id = %s AND retrieval_profile = %s;
+                    """,
+                    (tenant, profile),
+                )
+                rev_row = cur.fetchone()
+                revision = int(rev_row[0]) if rev_row is not None else 0
+
+                if strict_profile:
+                    self._assert_profile_consistent(
+                        tenant_id=tenant,
+                        retrieval_profile=profile,
+                        model_name=clean_model,
+                        model_revision=clean_rev,
+                        include_incomplete=include_incomplete,
+                    )
+
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+
+        records = [
             BM25ChunkRecord(
                 chunk_id=row[0],
                 document_id=row[1],
@@ -964,6 +1067,7 @@ class PgVectorStore:
             )
             for row in rows
         ]
+        return revision, records
 
     def delete_document(
         self,

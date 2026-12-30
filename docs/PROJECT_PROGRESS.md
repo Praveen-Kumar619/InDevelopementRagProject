@@ -102,14 +102,23 @@
   - **BM25 Scalability (100–2,000 synthetic chunks):** Build `1.68–34.72 ms`, mean query `0.257–5.148 ms`.
 - **Phase 3 Test Suite (119 unique tests, all passing):** 98 unit (`2.53s`), 4 embedding (`11.91s`), 1 OCR (`4.46s`), 1 reranker (`15.17s`), 13 PostgreSQL, 2 Ollama/E2E.
 
+## Completed Phase 3.1 (Hybrid Retrieval Reliability, Correctness & Security Hardening)
+- **Milestone 1 — Transactional BM25 cache invalidation:** Added migration `007_phase_3_1_corpus_revisions` (`corpus_revisions` table + triggers on `documents` and `chunks`), `PgVectorStore.get_corpus_revision()`, and `load_bm25_snapshot()` (`REPEATABLE READ`). `BM25IndexManager` validates cached snapshots against committed DB revisions, never overwrites newer revisions with slow stale builds, and reflects cross-connection mutations/deletions/status changes automatically.
+- **Milestone 2 — Retriever & cross-encoder model reuse:** `HybridRetriever` lazily constructs and reuses one `CrossEncoderReranker` (thread-safe double-checked locking) only when `hybrid_rerank` has fused candidates; `CrossEncoderReranker.load()` is thread-safe (`_load_lock`); `rag_pipeline.py` CLI reuses one `HybridRetriever` across all demo queries; `with_store()` allows replacing DB connections without losing cached models or BM25 manager.
+- **Milestone 3 — Consistent sparse & dense scope:** Added shared corpus eligibility checks (`_assert_profile_consistent()` with optional `model_name`/`model_revision`) to `load_bm25_chunks()` / `load_bm25_snapshot()`. Expanded BM25 cache key to `(tenant_id, retrieval_profile, include_incomplete, model_name, model_revision, strict_profile)` and added `retrieval_profile` verification at the generation boundary.
+- **Milestone 4 — Hardened Reciprocal Rank Fusion:** Deduplicates repeated `chunk_id` entries within each individual ranked list (keeping best valid rank), validates integer ranks >= 1 and finite scores, and rejects conflicting `tenant_id`, `document_id`, `document_version`, or `retrieval_profile` metadata.
+- **Milestone 5 — Cross-encoder & BM25 edge cases:** Validates reranker output shape/count/finiteness, tracks `truncated_pairs` against `max_length=512`, reports `init_ms`/`cache_hit`/`corpus_revision`/counts in `RetrievalDiagnostics` (including dense-only mode), upgrades `tokenize_bm25()` to Unicode + compound identifiers, and guards against tokenless corpora (`BM25Okapi` div-by-zero).
+- **Milestone 6 — Regression benchmark & lifecycle measurements (`docs/phase3_1_benchmark_results.json`):**
+  - Phase 2.1 ablation (19 eval queries): `dense` Hit@1=`0.9474`/MRR@5=`0.9649` (`39.49 ms`); `bm25` `1.0000`/`1.0000` (`4.36 ms`); `hybrid` `0.9474`/`0.9737` (`41.35 ms`); `hybrid_rerank` `1.0000`/`1.0000` (`602.64 ms`).
+  - Lifecycle experiment: cold BM25 build `18.30 ms`, warm BM25 retrieval `2.182 ms` (revision check `1.883 ms`), rebuild after ingest `17.03 ms`, rebuild after delete `14.79 ms`, reranker `load_count=1` across 5 sequential queries (cold init `481.61 ms`, warm rerank stage `68.11 ms`).
+- **Phase 3.1 Test Suite (137 unique tests, all passing):** full pytest run `136 passed` + updated `test_live_legacy_milestone_6_migration_and_provenance` (`1 passed in 3.93s`).
+
 ## Planned (not yet implemented)
-- Phase 4+: LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
-- Phase 4+: LangChain, LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
+- Phase 4+: Genuine LangChain/LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
 
 ## Known limitations
 - Tenant scoping is currently application-enforced (foundational only), **not** full enterprise authentication, RBAC, document ACLs, or PostgreSQL Row-Level Security (planned for Phase 6).
+- `LangChainRetrieverAdapter` is a lightweight dict-returning compatibility wrapper, not genuine `langchain_core` `Document` integration (deferred to Phase 4).
 - Existing pre-6.1 legacy documents in the dev DB (`demo-tenant`, `test-tenant`) have `NULL model_revision` and pages marked `reconstructed_legacy_chunks`; they are intentionally excluded from verified-revision search until explicitly re-indexed.
-- Character-based chunking (800 chars, 150 overlap) is not yet token-aware; chunks exceeding 256 tokens are rejected (`TokenLimitExceededError`) rather than silently truncated.
-- Heuristic hyphen handling at line breaks can still mis-join uncommon compounds; `raw_text` is preserved.
-- No OCR or table structure parsing yet.
+- Evaluation datasets (`eval_phase2_v2`, `eval_phase3_challenge`) are small synthetic corpora and do not yet demonstrate multi-document reasoning or large-scale hybrid superiority (deferred to Phases 4–5 and 8).
 - Exact pgvector cosine scan is used; ANN indexes (HNSW / IVFFlat) are deferred until Phase 8 benchmarking.

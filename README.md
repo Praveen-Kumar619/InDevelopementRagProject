@@ -3,12 +3,12 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1: Milestones 1–7.1; Phase 2 & 2.1: Milestones 8–14; Phase 3: Milestones 1–7):**
+**Implemented and verified (Phase 1: Milestones 1–7.1; Phase 2 & 2.1: Milestones 8–14; Phase 3: Milestones 1–7; Phase 3.1: Hardening Milestones 1–7):**
 - Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
 - Local **Tesseract OCR** (`pytesseract==0.3.13`, `Pillow==13.0.0`, optional fallback for scanned/mixed PDFs and images, blank-page detection, CER/WER evaluation)
 - Structured **table extraction** for PDF (PyMuPDF `find_tables()`) and DOCX, header-aware row serialization, and row-boundary oversized table splitting
 - Four configurable **chunking strategies** (`fixed`, `token`, `recursive`, `semantic`) with model token-limit enforcement and extraction/chunking-aware deduplication (`006_phase_2_1_integrity`)
-- **Phase 3 Hybrid Retrieval & Reranking:** Tenant- and profile-scoped **BM25** (`rank-bm25==0.2.2`, cached `BM25IndexManager`), **Reciprocal Rank Fusion** (`k=60`), local **Cross-Encoder** reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2` with lazy loading & RRF fallback), unified `HybridRetriever` (`dense`, `bm25`, `hybrid`, `hybrid_rerank`), thin `LangChainRetrieverAdapter`, and stage diagnostics in `rag_pipeline`
+- **Phase 3 & 3.1 Hybrid Retrieval & Reranking:** Tenant- and profile-scoped **BM25** (`rank-bm25==0.2.2`, Unicode + compound identifier tokenizer, tokenless-corpus safety, PostgreSQL revision-validated `BM25IndexManager` via migration `007_phase_3_1_corpus_revisions`), hardened **Reciprocal Rank Fusion** (`k=60`, per-method deduplication keeping best valid rank, strict metadata/score/rank checks), thread-safe lazy local **Cross-Encoder** reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2` with strict output validation, truncation reporting, and RRF fallback), reusable `HybridRetriever` (`dense`, `bm25`, `hybrid`, `hybrid_rerank`, `with_store()`), lightweight dict-returning `LangChainRetrieverAdapter`, and full stage diagnostics in `rag_pipeline`
 - Page-level PDF text extraction with collision-free document identity (`document_id`, SHA-256 `content_hash`, version, tenant)
 - Text cleaning with conservative compound/acronym hyphen preservation and `raw_text` retention
 - Overlapping word-boundary chunking with page-level isolation and collision-free chunk IDs
@@ -85,7 +85,7 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
     $env:OLLAMA_CPU = "1"
     python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **119** — all passing.)*
+*(Total unique tests: **137** — all passing, including 18 new Phase 3.1 hardening regression tests.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

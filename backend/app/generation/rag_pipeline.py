@@ -82,15 +82,35 @@ class RAGAnswer:
     retrieval_diagnostics: object | None = None
 
 
-def _validate_retrieved_tenants(results: Sequence[SearchResult], tenant_id: str) -> str:
-    """Defense-in-depth check ensuring every retrieved chunk belongs to `tenant_id`."""
+def _validate_retrieved_tenants(
+    results: Sequence[SearchResult],
+    tenant_id: str,
+    *,
+    retrieval_profile: str | None = None,
+) -> str:
+    """Defense-in-depth check ensuring every retrieved chunk matches tenant (and optional profile)."""
     expected = require_tenant_id(tenant_id)
+    expected_profile = (
+        retrieval_profile.strip()
+        if isinstance(retrieval_profile, str) and retrieval_profile.strip()
+        else None
+    )
     for res in results:
         actual = res.tenant_id.strip() if isinstance(res.tenant_id, str) else ""
         if not actual or actual != expected:
             raise TenantIsolationError(
                 "Generation boundary blocked unauthorized or mismatched tenant data."
             )
+        if expected_profile is not None:
+            actual_profile = (
+                res.retrieval_profile.strip()
+                if isinstance(res.retrieval_profile, str)
+                else ""
+            )
+            if actual_profile != expected_profile:
+                raise TenantIsolationError(
+                    "Generation boundary blocked mismatched retrieval_profile data."
+                )
     return expected
 
 
@@ -100,16 +120,18 @@ def answer_from_results(
     llm_client: ChatModel,
     *,
     tenant_id: str,
+    retrieval_profile: str | None = None,
     retrieval_ms: float = 0.0,
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     temperature: float = 0.0,
     num_predict: int = 512,
 ) -> RAGAnswer:
-    """Validate tenant scope, construct bounded context, generate, and validate citations.
+    """Validate tenant/profile scope, construct bounded context, generate, and validate citations.
 
     Validation rules:
-    - Any chunk missing `tenant_id` or belonging to another tenant raises `TenantIsolationError`
-      before context construction or LLM invocation.
+    - Any chunk missing `tenant_id` or belonging to another tenant (or mismatched
+      `retrieval_profile` when specified) raises `TenantIsolationError` before
+      context construction or LLM invocation.
     - Empty context abstains immediately (`INSUFFICIENT_EVIDENCE`) without calling the LLM.
     - Empty/whitespace responses, truncated responses (`done_reason == "length"` or `done=False`),
       mixed abstentions, unknown citation tags, and uncited substantive answers are rejected
@@ -118,7 +140,9 @@ def answer_from_results(
     """
     if not isinstance(query, str) or not query.strip():
         raise ValueError("Query must be a non-empty string.")
-    _validate_retrieved_tenants(results, tenant_id)
+    _validate_retrieved_tenants(
+        results, tenant_id, retrieval_profile=retrieval_profile
+    )
 
     clean_query = query.strip()
     context, available_citations = build_context_and_citations(
@@ -356,12 +380,13 @@ def run_pgvector_rag(
         diagnostics = out.diagnostics
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
-    # Independent generation-boundary tenant check inside answer_from_results.
+    # Independent generation-boundary tenant + profile check inside answer_from_results.
     ans = answer_from_results(
         query,
         results,
         llm_client,
         tenant_id=tenant,
+        retrieval_profile=retrieval_profile,
         retrieval_ms=retrieval_ms,
         max_context_chars=max_context_chars,
         temperature=temperature,
@@ -524,6 +549,9 @@ def main() -> None:
             else:
                 raise SystemExit(f"Path not found: {args.ingest}")
 
+        from app.retrieval.hybrid_retriever import HybridRetriever
+
+        shared_retriever = HybridRetriever(store, embedder)
         queries = [args.query] if args.query else list(DEMO_QUERIES)
         for query in queries:
             rag_answer = run_pgvector_rag(
@@ -535,6 +563,7 @@ def main() -> None:
                 top_k=args.top_k,
                 retrieval_profile=args.retrieval_profile,
                 retrieval_mode=args.retrieval_mode,
+                hybrid_retriever=shared_retriever,
                 bm25_k=args.bm25_k,
                 dense_k=args.dense_k,
                 fused_k=args.fused_k,
@@ -547,10 +576,12 @@ def main() -> None:
                 d = rag_answer.retrieval_diagnostics
                 print(
                     f"Diagnostics: mode={d.mode} profile={d.retrieval_profile} "
-                    f"bm25={len(d.bm25_candidates)} ({d.bm25_ms:.1f}ms) "
-                    f"dense={len(d.dense_candidates)} ({d.dense_ms:.1f}ms) "
-                    f"fused={len(d.fused_candidates)} ({d.fusion_ms:.1f}ms) "
-                    f"rerank_ms={d.rerank_ms:.1f}ms fallback={d.fallback_used}"
+                    f"rev={d.corpus_revision} cache_hit={d.cache_hit} "
+                    f"bm25={d.bm25_count} ({d.bm25_ms:.1f}ms) "
+                    f"dense={d.dense_count} ({d.dense_ms:.1f}ms) "
+                    f"fused={d.fused_count} ({d.fusion_ms:.1f}ms) "
+                    f"rerank_ms={d.rerank_ms:.1f}ms init_ms={d.reranker_init_ms:.1f}ms "
+                    f"truncated={d.reranker_truncated_pairs} fallback={d.fallback_used}"
                 )
     finally:
         conn.close()

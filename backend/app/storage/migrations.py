@@ -468,6 +468,91 @@ def _apply_006_phase_2_1_integrity(cur: Any) -> None:
     )
 
 
+def _apply_007_phase_3_1_corpus_revisions(cur: Any) -> None:
+    """Add transactional corpus_revisions table and triggers for BM25 cache invalidation."""
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS corpus_revisions (
+            tenant_id TEXT NOT NULL CHECK (length(btrim(tenant_id)) > 0),
+            retrieval_profile TEXT NOT NULL CHECK (length(btrim(retrieval_profile)) > 0),
+            revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, retrieval_profile)
+        );
+        """
+    )
+    cur.execute(
+        """
+        CREATE OR REPLACE FUNCTION bump_corpus_revision(p_tenant_id TEXT, p_retrieval_profile TEXT)
+        RETURNS VOID AS $$
+        BEGIN
+            IF p_tenant_id IS NULL OR length(btrim(p_tenant_id)) = 0 THEN
+                RETURN;
+            END IF;
+            IF p_retrieval_profile IS NULL OR length(btrim(p_retrieval_profile)) = 0 THEN
+                RETURN;
+            END IF;
+            INSERT INTO corpus_revisions (tenant_id, retrieval_profile, revision, updated_at)
+            VALUES (p_tenant_id, p_retrieval_profile, 1, NOW())
+            ON CONFLICT (tenant_id, retrieval_profile)
+            DO UPDATE SET
+                revision = corpus_revisions.revision + 1,
+                updated_at = NOW();
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    cur.execute(
+        """
+        CREATE OR REPLACE FUNCTION trg_bump_corpus_revision()
+        RETURNS TRIGGER AS $$
+        BEGIN
+            IF TG_OP = 'INSERT' THEN
+                PERFORM bump_corpus_revision(NEW.tenant_id, NEW.retrieval_profile);
+                RETURN NEW;
+            ELSIF TG_OP = 'DELETE' THEN
+                PERFORM bump_corpus_revision(OLD.tenant_id, OLD.retrieval_profile);
+                RETURN OLD;
+            ELSIF TG_OP = 'UPDATE' THEN
+                PERFORM bump_corpus_revision(OLD.tenant_id, OLD.retrieval_profile);
+                IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+                   OR NEW.retrieval_profile IS DISTINCT FROM OLD.retrieval_profile THEN
+                    PERFORM bump_corpus_revision(NEW.tenant_id, NEW.retrieval_profile);
+                END IF;
+                RETURN NEW;
+            END IF;
+            RETURN NULL;
+        END;
+        $$ LANGUAGE plpgsql;
+        """
+    )
+    cur.execute("DROP TRIGGER IF EXISTS trg_documents_corpus_revision ON documents;")
+    cur.execute(
+        """
+        CREATE TRIGGER trg_documents_corpus_revision
+            AFTER INSERT OR UPDATE OR DELETE ON documents
+            FOR EACH ROW EXECUTE FUNCTION trg_bump_corpus_revision();
+        """
+    )
+    cur.execute("DROP TRIGGER IF EXISTS trg_chunks_corpus_revision ON chunks;")
+    cur.execute(
+        """
+        CREATE TRIGGER trg_chunks_corpus_revision
+            AFTER INSERT OR UPDATE OR DELETE ON chunks
+            FOR EACH ROW EXECUTE FUNCTION trg_bump_corpus_revision();
+        """
+    )
+    # Seed revisions for any existing (tenant_id, retrieval_profile) pairs so they start at >= 1.
+    cur.execute(
+        """
+        INSERT INTO corpus_revisions (tenant_id, retrieval_profile, revision, updated_at)
+        SELECT DISTINCT tenant_id, retrieval_profile, 1, NOW()
+        FROM documents
+        ON CONFLICT (tenant_id, retrieval_profile) DO NOTHING;
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -485,6 +570,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("005_milestone_12_chunking_config")
         if "006_phase_2_1_integrity" not in report.applied_migrations:
             pending.append("006_phase_2_1_integrity")
+        if "007_phase_3_1_corpus_revisions" not in report.applied_migrations:
+            pending.append("007_phase_3_1_corpus_revisions")
         return pending
 
     applied_now: list[str] = []
@@ -523,6 +610,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "006_phase_2_1_integrity",
                         "Physical page numbers, extraction-aware dedup, and retrieval profile isolation",
+                    ),
+                    (
+                        "007_phase_3_1_corpus_revisions",
+                        "Transactional corpus revision table and triggers for BM25 cache invalidation",
                     ),
                 ):
                     cur.execute(
@@ -606,6 +697,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("006_phase_2_1_integrity")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("007_phase_3_1_corpus_revisions",),
+                )
+                if cur.fetchone() is None:
+                    _apply_007_phase_3_1_corpus_revisions(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "007_phase_3_1_corpus_revisions",
+                            "Transactional corpus revision table and triggers for BM25 cache invalidation",
+                        ),
+                    )
+                    applied_now.append("007_phase_3_1_corpus_revisions")
     return applied_now
 
 
