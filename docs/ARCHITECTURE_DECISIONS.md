@@ -219,3 +219,19 @@
     and enforced by `_thread_owners` (failing closed with `TenantIsolationError` on mismatch).
     Prior assistant turns serve only as bounded follow-up context; every turn retrieves fresh
     authorized evidence from PostgreSQL/BM25.
+52. **Fail-closed semantic grounding vs. citation syntax (Phase 4.1 M2):**
+    Valid `[S#]` syntax only proves reference integrity (`citation_syntax_ok=True`), never semantic
+    entailment (`grounding_ok=False`, `verification_status=UNVERIFIED`). Mandatory grounding
+    verification uses structured claim-level checks (`ClaimVerificationItem`), rejects unknown
+    refs, and fails closed to `UNVERIFIED` on malformed output, timeout, truncation, or budget exhaustion.
+53. **Decoupled sufficiency grading & answer-bearing signals (Phase 4.1 M3):**
+    Topical overlap alone (or "no specific entitlement is listed") cannot yield `sufficient`.
+    `enable_llm_evidence_grading` is configured independently of `routing_policy`.
+54. **Actual evidence stage contracts & source-bound scoring (Phase 4.1 M1/M6/M7):**
+    `AgenticRAGResult` exposes `retrieval_rounds`, `accumulated_evidence`, `reranked_evidence`,
+    `relevant_evidence`, `generation_context_evidence`, and `cited_chunk_ids` directly for
+    benchmarking and future Phase 5 RAGAS evaluation — eliminating reconstruction retrieval bias.
+55. **Collision-safe checkpointing & strict budget accounting (Phase 4.1 M5):**
+    Checkpoint keys use SHA-256 of JSON `[tenant_id, retrieval_profile, thread_id]`, per-turn
+    working state uses unique execution IDs, thread locks serialize concurrent turns, and model
+    calls are counted before invocation with budget reserved for mandatory verification.

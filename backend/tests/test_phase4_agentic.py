@@ -309,6 +309,7 @@ def test_m3_m8_langgraph_corrective_retry_regen_abstention_and_checkpoint_isolat
     cfg = AgenticConfig(
         routing_policy="heuristic",
         retrieval_profile="p1",
+        enable_llm_evidence_grading=False,
         enable_llm_grounding_check=False,
         max_retrieval_rounds=2,
         max_generation_attempts=2,

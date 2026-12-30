@@ -91,7 +91,7 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
     $env:OLLAMA_CPU = "1"
     python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **145** — all passing, including 18 Phase 3.1 hardening tests and 8 Phase 4 LangChain/LangGraph + live E2E tests.)*
+*(Total unique tests: **152** — all passing, including Phase 3.1 hardening, Phase 4 LangChain/LangGraph, and Phase 4.1 grounding/sufficiency/revision correctness + live real-Ollama grounding E2E tests.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

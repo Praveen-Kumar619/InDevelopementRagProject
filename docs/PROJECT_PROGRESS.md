@@ -124,6 +124,19 @@
   - `D_full_agentic_heuristic`: Hit@5=`1.0000`, MRR@5=`0.9773`, mean `304.37 ms`, avg attempts `1.25`, 2/2 abstentions, rerank `75%`.
 - **Phase 4 Test Suite (145 unique tests, all passing):** full run `141 passed, 4 failed` (test caller updates for new `corpus_namespace` key, disjoint tokens, and `Citation` kwargs) + 4/4 re-run passing; includes live E2E PostgreSQL → LangGraph → Ollama test (`test_live_e2e_postgres_langgraph_ollama_agentic_rag`).
 
+## Completed Phase 4.1 (Agentic RAG Correctness, Grounding Reliability & Evaluation Integrity)
+- **Milestone 1 — Actual execution evidence & source-bound scoring:** Extended `AgenticRAGState` / `AgenticRAGResult` with `retrieval_rounds`, `reranked_evidence`, `generation_context_evidence`, and `cited_chunk_ids`. Replaced reconstruction retrieval in benchmark with actual agent execution evidence and source-bound `SourceBoundRequirement` matching.
+- **Milestone 2 — Fail-closed semantic grounding validation:** Added `VerificationStatus` (`VERIFIED`, `CONTRADICTED`, `INSUFFICIENT_EVIDENCE`, `UNVERIFIED`, `VERIFICATION_ERROR`, `DISABLED`) and claim-level `ClaimVerificationItem`. `deterministic_validate_answer()` validates syntax/provenance only and never claims semantic grounding. Failed/malformed/budget-exhausted mandatory verification fails closed to `UNVERIFIED`.
+- **Milestone 3 — Evidence sufficiency grading:** Added `has_answer_bearing_signal()` so topical overlap alone (or "no specific entitlement is listed") never yields `sufficient`. Decoupled `enable_llm_evidence_grading` from `routing_policy`.
+- **Milestone 4 — Multi-doc coverage & rewriting:** Added stable `QueryRequirement` records, `recompute_coverage_from_evidence()` after pruning/reranking/context truncation, `_select_diverse_evidence()`, rewrite execution priority, `_preserve_critical_tokens()`, and differentiated post-validation recovery routes.
+- **Milestone 5 — Corpus revisions, budgets & checkpoints:** Added `corpus_revision` lookup to dense-only retrieval, enforced `max_corpus_revision_retries`, fixed `max_model_calls` off-by-one (reserving budget for grounding & counting failed calls), tightened per-call Ollama timeouts to remaining deadline, and switched to SHA-256 collision-safe checkpoint keys with per-execution working-state isolation and thread locks.
+- **Milestones 6–7 — Real local Ollama 4-way benchmark (`docs/phase4_1_benchmark_results.json`, `docs/phase4_1_query_results.json`):** Predefined 8-question held-out subset on `data/eval_phase4`, real `llama3:latest` CPU (`OLLAMA_CPU=1`), zero reconstruction retrieval:
+  - `A_dense_rag`: Ret Hit `1.0000`, Gen-Ctx Hit `1.0000`, Fact Correctness `1.0000`, Abstentions `1/1` (`0/7` incorrect), Verification `DISABLED`, Mean `22.00 s` (`1.00` call).
+  - `B_hybrid_rerank_rag`: Ret Hit `1.0000`, Gen-Ctx Hit `1.0000`, Fact Correctness `1.0000`, Abstentions `1/1` (`0/7` incorrect), Verification `DISABLED`, Mean `15.15 s` (`1.00` call).
+  - `C_adaptive_no_retry`: Ret Hit `1.0000`, Gen-Ctx Hit `0.8571`, Fact Correctness `0.7143`, Abstentions `1/1` (`1/7` incorrect), Verified `6`, Attack `0`, Mean `27.79 s` (`1.50` calls).
+  - `D_full_agentic`: Ret Hit `1.0000`, Gen-Ctx Hit `0.8571`, Fact Correctness `0.8571`, Abstentions `1/1` (`0/7` incorrect), Verified `6`, Attack `0`, Mean `86.65 s` (`2.75` calls).
+- **Phase 4.1 Test Suite (152 unique tests, all passing):** `152 passed in 216.32s` (`0` failed, `0` skipped), including `test_live_e2e_phase4_1_with_real_llm_grounding_enabled`.
+
 ## Planned (not yet implemented)
 - Phase 5+: RAGAS automated evaluation, expanded multi-document eval, enterprise auth/RBAC/PostgreSQL RLS, FastAPI, React UI, Azure/CI.
 

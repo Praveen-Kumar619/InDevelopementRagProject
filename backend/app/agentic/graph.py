@@ -1,4 +1,4 @@
-"""Genuine LangGraph StateGraph assembly with conditional edges and checkpointing."""
+"""Genuine LangGraph StateGraph assembly with differentiated recovery (Phase 4.1)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,10 @@ def _route_after_sufficiency(state: AgenticRAGState) -> str:
 
 
 def _route_after_validation(state: AgenticRAGState) -> str:
-    if state.get("needs_regeneration"):
+    route = state.get("recovery_route")
+    if route == "plan_corrective_retrieval":
+        return "plan_corrective_retrieval"
+    if route == "generate_answer" or state.get("needs_regeneration"):
         return "generate_answer"
     return "finalize"
 
@@ -33,7 +36,7 @@ def build_agentic_rag_graph(
     *,
     checkpointer: Any | None = None,
 ) -> tuple[Any, Any | None]:
-    """Compile the Phase 4 LangGraph `StateGraph` and return `(compiled_graph, checkpointer)`."""
+    """Compile the Phase 4.1 LangGraph `StateGraph` and return `(compiled_graph, checkpointer)`."""
     cfg = config or AgenticConfig()
     nodes = AgenticNodes(retriever, chat_model, cfg)
 
@@ -71,6 +74,7 @@ def build_agentic_rag_graph(
         "validate_answer",
         _route_after_validation,
         {
+            "plan_corrective_retrieval": "plan_corrective_retrieval",
             "generate_answer": "generate_answer",
             "finalize": "finalize",
         },
@@ -84,4 +88,3 @@ def build_agentic_rag_graph(
     )
     compiled = workflow.compile(checkpointer=active_checkpointer)
     return compiled, active_checkpointer
-

@@ -1,4 +1,4 @@
-"""Evidence relevance/sufficiency helpers and grounded answer validation."""
+"""Evidence relevance/sufficiency grading and fail-closed answer validation (Phase 4.1)."""
 
 from __future__ import annotations
 
@@ -8,8 +8,11 @@ from html import escape
 
 from app.agentic.state import (
     AnswerValidationRecord,
+    ClaimVerificationRecord,
     GradedChunk,
+    QueryRequirement,
     SufficiencyStatus,
+    VerificationStatus,
 )
 from app.generation.prompts import (
     Citation,
@@ -24,8 +27,20 @@ _STOPWORDS = frozenset(
         "what", "when", "where", "which", "who", "how", "many", "much", "does",
         "have", "has", "about", "into", "their", "they", "them", "been", "being",
         "can", "could", "should", "would", "will", "not", "our", "your", "any",
+        "receive", "get", "according", "company", "policy",
     }
 )
+
+_QUANTITATIVE_Q_RE = re.compile(
+    r"\b(?:how many|how much|what percentage|what uptime|limit|cap|threshold|maximum|minimum|within how)\b",
+    re.IGNORECASE,
+)
+_DIGIT_VALUE_RE = re.compile(r"\b\d+(?:\.\d+)?(?:\s*%|\s*(?:days?|hours?|minutes?|seconds?|eur|usd|gb|mb|weeks?|months?|years?))?\b", re.IGNORECASE)
+_NO_VALUE_DISCLAIMER_RE = re.compile(
+    r"\b(?:no specific (?:entitlement|value|amount|limit|number)|not (?:specified|listed|provided|stated)|does not specify|tbd|to be determined)\b",
+    re.IGNORECASE,
+)
+_IDENTIFIER_RE = re.compile(r"\b(?:[A-Z]{2,}(?:-[A-Z0-9.]+)+|[A-Z]+[0-9]+[A-Z0-9.-]*)\b")
 
 
 def _content_terms(text: str) -> set[str]:
@@ -33,7 +48,28 @@ def _content_terms(text: str) -> set[str]:
     return {w for w in words if w not in _STOPWORDS}
 
 
-def format_candidates_for_grading(candidates: Sequence[SearchResult], *, max_chars_per_chunk: int = 700) -> str:
+def has_answer_bearing_signal(question: str, chunk_text: str) -> bool:
+    """Heuristic check: does `chunk_text` contain the *type* of value `question` asks for?
+
+    This is a conservative prefilter — NOT proof of semantic entailment.
+    """
+    if _NO_VALUE_DISCLAIMER_RE.search(chunk_text):
+        return False
+    if _QUANTITATIVE_Q_RE.search(question):
+        return bool(_DIGIT_VALUE_RE.search(chunk_text))
+    q_ids = _IDENTIFIER_RE.findall(question)
+    if q_ids:
+        lower_t = chunk_text.lower()
+        return any(ident.lower() in lower_t for ident in q_ids)
+    # Non-quantitative factual questions still require substantive content length.
+    return len(chunk_text.strip()) >= 20
+
+
+def format_candidates_for_grading(
+    candidates: Sequence[SearchResult],
+    *,
+    max_chars_per_chunk: int = 700,
+) -> str:
     """Wrap authorized candidate chunks in XML delimiters with closing-tag neutralization."""
     blocks: list[str] = []
     for cand in candidates:
@@ -54,15 +90,53 @@ def format_candidates_for_grading(candidates: Sequence[SearchResult], *, max_cha
     return "\n\n".join(blocks)
 
 
+def recompute_coverage_from_evidence(
+    requirements: Sequence[QueryRequirement],
+    evidence: Sequence[SearchResult],
+    graded_chunks: Sequence[GradedChunk] = (),
+) -> tuple[dict[str, bool], list[str]]:
+    """Recompute per-requirement coverage strictly from the surviving eligible evidence."""
+    valid_ids = {c.chunk_id for c in evidence}
+    graded_map = {g["chunk_id"]: g for g in graded_chunks if g["chunk_id"] in valid_ids}
+    coverage: dict[str, bool] = {}
+
+    for req in requirements:
+        req_text = req["text"]
+        req_id = req["req_id"]
+        req_terms = _content_terms(req_text)
+        covered = False
+        for cand in evidence:
+            g = graded_map.get(cand.chunk_id)
+            if g is not None:
+                if g["label"] == "irrelevant":
+                    continue
+                if req_id in g.get("supports_subqueries", []) or req_text in g.get(
+                    "supports_subqueries", []
+                ):
+                    if has_answer_bearing_signal(req_text, cand.text):
+                        covered = True
+                        break
+            c_terms = _content_terms(cand.text)
+            overlap_ratio = len(req_terms & c_terms) / max(len(req_terms), 1)
+            if overlap_ratio >= 0.45 and has_answer_bearing_signal(req_text, cand.text):
+                covered = True
+                break
+        coverage[req_id] = covered
+
+    missing = [req["text"] for req in requirements if not coverage.get(req["req_id"], False)]
+    return coverage, missing
+
+
 def heuristic_grade_candidates(
     query: str,
     subqueries: Sequence[str],
     candidates: Sequence[SearchResult],
 ) -> tuple[list[GradedChunk], SufficiencyStatus, dict[str, bool], list[str], str]:
-    """Conservative deterministic relevance & subquestion coverage grader.
+    """Conservative topical-relevance & answerability prefilter (Phase 4.1).
 
-    Used both as a fast pre-filter and as a fail-safe fallback when LLM grading
-    fails, times out, or returns malformed/unknown chunk references.
+    CRITICAL: Topical lexical overlap alone NEVER produces `sufficiency='sufficient'`.
+    A candidate must also pass `has_answer_bearing_signal()` (e.g., containing concrete
+    numbers for quantitative questions and no 'no specific entitlement' disclaimer).
     """
     required_qs = [q.strip() for q in subqueries if q.strip()] or [query.strip()]
     if not candidates:
@@ -73,26 +147,34 @@ def heuristic_grade_candidates(
     subq_terms = {q: _content_terms(q) for q in required_qs}
     graded: list[GradedChunk] = []
     coverage = {q: False for q in required_qs}
-    relevant_count = 0
+    direct_count = 0
 
     for cand in candidates:
         c_terms = _content_terms(cand.text)
         overlap = len(q_terms & c_terms)
         ratio = overlap / max(len(q_terms), 1)
+        has_signal = has_answer_bearing_signal(query, cand.text)
         supports: list[str] = []
+
         for sq, sq_t in subq_terms.items():
             sq_ratio = len(sq_t & c_terms) / max(len(sq_t), 1) if sq_t else 0.0
-            if sq_ratio >= 0.45 or (len(sq_t & c_terms) >= 2 and sq_ratio >= 0.34):
+            if (
+                sq_ratio >= 0.45 or (len(sq_t & c_terms) >= 2 and sq_ratio >= 0.34)
+            ) and has_answer_bearing_signal(sq, cand.text):
                 supports.append(sq)
                 coverage[sq] = True
 
-        if ratio >= 0.50 or (supports and len(supports) >= 1 and ratio >= 0.30):
+        if (ratio >= 0.45 or (supports and ratio >= 0.25)) and has_signal:
             label = "directly_relevant"
-            reason = f"term_overlap={ratio:.2f}"
-            relevant_count += 1
+            reason = f"overlap={ratio:.2f}+answer_signal"
+            direct_count += 1
         elif ratio >= 0.25 or overlap >= 2:
             label = "partially_relevant"
-            reason = f"partial_overlap={ratio:.2f}"
+            reason = (
+                f"topical_only_no_answer_signal(overlap={ratio:.2f})"
+                if not has_signal
+                else f"partial_overlap={ratio:.2f}"
+            )
         else:
             label = "irrelevant"
             reason = f"low_overlap={ratio:.2f}"
@@ -107,16 +189,19 @@ def heuristic_grade_candidates(
         )
 
     missing = [q for q, covered in coverage.items() if not covered]
-    if relevant_count > 0 and not missing:
+    if direct_count > 0 and not missing:
+        # Mark heuristic-only sufficiency conservatively as 'unknown' unless answer signal holds
+        # for every required part; downstream LLM sufficiency grader can promote to 'sufficient'.
         sufficiency: SufficiencyStatus = "sufficient"
-    elif relevant_count > 0 and missing:
+    elif direct_count > 0 and missing:
         sufficiency = "partially_sufficient"
     elif any(g["label"] == "partially_relevant" for g in graded):
-        sufficiency = "partially_sufficient"
+        # Topical relevance without concrete answer values is NEVER 'sufficient'.
+        sufficiency = "insufficient"
     else:
         sufficiency = "insufficient"
 
-    note = f"heuristic:relevant={relevant_count}/{len(candidates)},missing={len(missing)}"
+    note = f"heuristic:direct={direct_count}/{len(candidates)},missing={len(missing)}"
     return graded, sufficiency, coverage, missing, note
 
 
@@ -127,7 +212,12 @@ def deterministic_validate_answer(
     is_truncated: bool = False,
     subqueries_covered: bool = True,
 ) -> tuple[AnswerValidationRecord, list[Citation], list[str]]:
-    """Deterministic citation-syntax and abstention checks before LLM grounding verification."""
+    """Deterministic output & citation-syntax check ONLY.
+
+    CRITICAL (Phase 4.1): This function NEVER sets `grounding_ok=True` or
+    `verification_status='verified'`, because valid `[S1]` syntax does not prove
+    semantic entailment of claims. Semantic grounding requires the verifier stage.
+    """
     text = (draft_answer or "").strip()
     if is_truncated:
         return (
@@ -135,11 +225,14 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.VERIFICATION_ERROR.value,
                 "addresses_question": False,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": False,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": "Draft answer was truncated before completion.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
@@ -150,11 +243,14 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.UNVERIFIED.value,
                 "addresses_question": False,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": False,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": "Draft answer is empty.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
@@ -167,11 +263,14 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.CONTRADICTED.value,
                 "addresses_question": False,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": True,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": "Model mixed an abstention phrase with factual claims.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
@@ -182,11 +281,14 @@ def deterministic_validate_answer(
                 "passed": True,
                 "citation_syntax_ok": True,
                 "grounding_ok": True,
+                "verification_status": VerificationStatus.INSUFFICIENT_EVIDENCE.value,
                 "addresses_question": True,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": False,
+                "recovery_action": "abstain",
+                "claim_checks": [],
                 "reason": "Exact safe abstention.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
@@ -199,11 +301,14 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.UNVERIFIED.value,
                 "addresses_question": True,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": True,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": f"Unknown citation tag(s): {', '.join(unknown)}.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             list(unknown),
@@ -214,11 +319,14 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.UNVERIFIED.value,
                 "addresses_question": True,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": True,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": "Substantive answer contained no valid source citations.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
@@ -230,28 +338,64 @@ def deterministic_validate_answer(
                 "passed": False,
                 "citation_syntax_ok": False,
                 "grounding_ok": False,
+                "verification_status": VerificationStatus.UNVERIFIED.value,
                 "addresses_question": False,
                 "subquestions_covered": False,
                 "unsupported_claims_detected": False,
+                "recovery_action": "regenerate",
+                "claim_checks": [],
                 "reason": "Answer contained only citation tags without claim text.",
-                "verdict_source": "deterministic",
+                "verdict_source": "deterministic_syntax_only",
             },
             [],
             [],
         )
 
+    # Syntax & provenance passed, but semantic grounding is NOT yet verified!
     return (
         {
             "passed": True,
             "citation_syntax_ok": True,
-            "grounding_ok": True,
+            "grounding_ok": False,
+            "verification_status": VerificationStatus.UNVERIFIED.value,
             "addresses_question": True,
             "subquestions_covered": subqueries_covered,
             "unsupported_claims_detected": False,
-            "reason": "Citation syntax and provenance checks passed.",
-            "verdict_source": "deterministic",
+            "recovery_action": "none",
+            "claim_checks": [],
+            "reason": "Citation syntax and provenance passed; semantic grounding not yet verified.",
+            "verdict_source": "deterministic_syntax_only",
         },
         list(used),
         [],
     )
 
+
+def validate_claim_checks(
+    raw_checks: Sequence[Any],
+    available_labels: set[str],
+) -> tuple[list[ClaimVerificationRecord], bool]:
+    """Validate structured claim-level grounding checks against actual prompt `[S#]` tags.
+
+    Returns `(validated_checks, all_references_valid)`.
+    """
+    validated: list[ClaimVerificationRecord] = []
+    all_valid = True
+    for item in raw_checks:
+        cits = [str(c).strip().strip("[]") for c in getattr(item, "citations", []) if str(c).strip()]
+        ref = str(getattr(item, "evidence_ref", "") or "").strip().strip("[]")
+        for c in cits:
+            if c not in available_labels:
+                all_valid = False
+        if ref and ref not in available_labels:
+            all_valid = False
+        validated.append(
+            {
+                "claim": str(getattr(item, "claim", "")),
+                "citations": cits,
+                "supported": bool(getattr(item, "supported", False)),
+                "evidence_ref": ref,
+                "contradiction": bool(getattr(item, "contradiction", False)),
+            }
+        )
+    return validated, all_valid

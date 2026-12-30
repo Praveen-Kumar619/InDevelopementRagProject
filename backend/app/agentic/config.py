@@ -1,4 +1,4 @@
-"""Configuration and bounded execution budgets for the Phase 4 Agentic RAG graph."""
+"""Configuration and bounded execution budgets for Phase 4.1 Agentic RAG."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ VALID_RETRIEVAL_MODES: tuple[str, ...] = ("dense", "bm25", "hybrid", "hybrid_rer
 class AgenticConfig:
     """Explicit, bounded configuration for stateful LangGraph RAG execution.
 
-    All limits are conservative initial defaults meant to guarantee deterministic
-    termination and bounded CPU-only latency on local hardware.
+    Decouples retrieval routing, LLM evidence grading, sufficiency checking,
+    and semantic answer grounding validation so each can be enabled independently.
     """
 
     routing_policy: RoutingPolicy = "heuristic"
@@ -39,16 +39,17 @@ class AgenticConfig:
     max_query_rewrites: int = 2
     max_generation_attempts: int = 2
     max_validation_rounds: int = 2
-    max_model_calls: int = 8
-    max_graph_steps: int = 30
+    max_model_calls: int = 10
+    max_graph_steps: int = 32
     max_wall_clock_seconds: float = 180.0
     max_corpus_revision_retries: int = 1
 
-    # Feature toggles (useful for controlled ablations)
+    # Independently configurable stage toggles
     enable_query_rewriting: bool = True
     enable_query_decomposition: bool = True
     enable_conditional_reranking: bool = True
     enable_evidence_grading: bool = True
+    enable_llm_evidence_grading: bool = True
     enable_corrective_retrieval: bool = True
     enable_llm_grounding_check: bool = True
     enable_checkpointing: bool = True
@@ -75,6 +76,8 @@ class AgenticConfig:
             raise ValueError("max_subqueries must be >= 1.")
         if self.max_query_rewrites < 0:
             raise ValueError("max_query_rewrites must be >= 0.")
+        if self.max_corpus_revision_retries < 0:
+            raise ValueError("max_corpus_revision_retries must be >= 0.")
         if self.max_generation_attempts < 1:
             raise ValueError("max_generation_attempts must be >= 1.")
         if self.max_validation_rounds < 1:
@@ -85,4 +88,3 @@ class AgenticConfig:
             raise ValueError("max_wall_clock_seconds must be > 0.")
         if self.max_history_turns < 0:
             raise ValueError("max_history_turns must be >= 0.")
-

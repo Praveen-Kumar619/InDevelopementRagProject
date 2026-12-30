@@ -1,4 +1,4 @@
-"""Typed LangGraph state, enums, and structured result types for Phase 4 Agentic RAG."""
+"""Typed LangGraph state, verification enums, and RAGAS-ready result types (Phase 4.1)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,19 @@ SufficiencyStatus = Literal[
     "partially_sufficient",
     "insufficient",
     "conflicting",
+    "unknown",
 ]
+
+
+class VerificationStatus(str, Enum):
+    """Explicit semantic grounding verification state (distinct from citation syntax)."""
+
+    VERIFIED = "verified"
+    CONTRADICTED = "contradicted"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    UNVERIFIED = "unverified"
+    VERIFICATION_ERROR = "verification_error"
+    DISABLED = "disabled"
 
 
 class WorkflowStatus(str, Enum):
@@ -41,6 +53,7 @@ class WorkflowStatus(str, Enum):
     ANSWERED = "answered"
     PARTIAL_ANSWER = "partial_answer"
     INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+    UNVERIFIED = "unverified"
     INVALID_OUTPUT = "invalid_output"
     LLM_ERROR = "llm_error"
     BUDGET_EXHAUSTED = "budget_exhausted"
@@ -62,6 +75,27 @@ class ConversationTurn(TypedDict):
     content: str
 
 
+class QueryRequirement(TypedDict):
+    """Stable identifier for one factual requirement derived from the original question."""
+
+    req_id: str
+    text: str
+    is_original: bool
+
+
+class RetrievalRoundRecord(TypedDict):
+    """Metadata for a single retrieval attempt (no raw confidential text)."""
+
+    attempt: int
+    req_id: str
+    query: str
+    mode: str
+    corpus_revision: int | None
+    chunk_ids: list[str]
+    document_names: list[str]
+    depth: int
+
+
 class GradedChunk(TypedDict):
     """Structured relevance decision bound to a real retrieved chunk_id."""
 
@@ -71,17 +105,30 @@ class GradedChunk(TypedDict):
     supports_subqueries: list[str]
 
 
+class ClaimVerificationRecord(TypedDict):
+    """Structured claim-level grounding decision validated against actual sources."""
+
+    claim: str
+    citations: list[str]
+    supported: bool
+    evidence_ref: str
+    contradiction: bool
+
+
 class AnswerValidationRecord(TypedDict):
-    """Combined deterministic + optional LLM grounding validation outcome."""
+    """Separated citation-syntax vs. semantic-grounding validation record."""
 
     passed: bool
     citation_syntax_ok: bool
     grounding_ok: bool
+    verification_status: str  # VerificationStatus value
     addresses_question: bool
     subquestions_covered: bool
     unsupported_claims_detected: bool
+    recovery_action: str  # "none" | "regenerate" | "retrieve_more" | "abstain" | "error"
+    claim_checks: list[ClaimVerificationRecord]
     reason: str
-    verdict_source: str  # "deterministic" | "deterministic+llm" | "llm_fallback"
+    verdict_source: str  # "deterministic_syntax_only" | "deterministic+llm" | "llm_error" | "disabled"
 
 
 class AgenticRAGState(TypedDict, total=False):
@@ -106,20 +153,28 @@ class AgenticRAGState(TypedDict, total=False):
     query_category: QueryCategory
     query_complexity: Literal["simple", "moderate", "complex"]
     query_plan: str
+    requirements: list[QueryRequirement]
     subqueries: list[str]
+    needs_rewrite_flag: bool
+    rewrite_applied: bool
     attempted_queries: list[str]
+    attempted_combinations: list[str]
     attempted_modes: list[str]
 
-    # Retrieval state
+    # Retrieval & multi-stage evidence tracking (Phase 4.1)
     selected_mode: str
     should_rerank: bool
     routing_reason: str
     retrieval_depth_multiplier: int
+    retrieval_rounds: list[RetrievalRoundRecord]
     current_candidates: list[SearchResult]
     accumulated_evidence: list[SearchResult]
+    reranked_evidence: list[SearchResult]
+    generation_context_evidence: list[SearchResult]
     evidence_sources_by_chunk: dict[str, list[str]]
     corpus_revision: int | None
     corpus_revision_retries: int
+    corpus_revision_conflict: bool
     cache_hits: list[bool]
     reranker_invocations: int
     reranker_fallback_used: bool
@@ -141,11 +196,13 @@ class AgenticRAGState(TypedDict, total=False):
     corrective_action: str
     needs_corrective_retrieval: bool
     needs_regeneration: bool
+    recovery_route: str  # "finalize" | "generate_answer" | "plan_corrective_retrieval"
 
     # Generation & validation outputs
     draft_answer: str
     final_answer: str
     citations: list[Citation]
+    cited_chunk_ids: list[str]
     unknown_citations: list[str]
     answer_validation: AnswerValidationRecord
     error: str | None
@@ -158,7 +215,7 @@ class AgenticRAGState(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class AgenticRAGResult:
-    """Typed output returned by `AgenticRAGService.ask()`."""
+    """Typed, RAGAS-ready output exposing actual execution evidence stages."""
 
     execution_id: str
     thread_id: str
@@ -167,6 +224,7 @@ class AgenticRAGResult:
     query: str
     answer: str
     status: WorkflowStatus
+    verification_status: VerificationStatus
     abstained: bool
     citations: tuple[Citation, ...]
     unknown_citations: tuple[str, ...]
@@ -187,4 +245,11 @@ class AgenticRAGResult:
     trace: tuple[TraceEvent, ...] = ()
     error: str | None = None
     validation_reason: str | None = None
-
+    # Explicit evidence stage contracts (for benchmarking & Phase 5 RAGAS)
+    retrieval_rounds: tuple[RetrievalRoundRecord, ...] = ()
+    accumulated_evidence: tuple[SearchResult, ...] = ()
+    reranked_evidence: tuple[SearchResult, ...] = ()
+    relevant_evidence: tuple[SearchResult, ...] = ()
+    generation_context_evidence: tuple[SearchResult, ...] = ()
+    cited_chunk_ids: tuple[str, ...] = ()
+    claim_checks: tuple[ClaimVerificationRecord, ...] = ()

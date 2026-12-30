@@ -72,13 +72,14 @@ def classify_query_heuristic(
     if _COMPARE_RE.search(clean):
         return "comparison", "complex", split_multi_part_query(clean)
 
-    # Multi-part questions: multiple question marks or "RPO and RTO" style conjunctions.
-    if clean.count("?") >= 2 or (
-        _MULTI_PART_RE.search(clean) and len(clean.split()) >= 7
+    # Multi-part questions: multiple question marks, explicit conjunctions, or "What are the X and Y?".
+    parts = split_multi_part_query(clean)
+    if len(parts) >= 2 and (
+        clean.count("?") >= 2
+        or _MULTI_PART_RE.search(clean)
+        or re.match(r"^what\s+(?:are|is)\s+", clean, flags=re.IGNORECASE)
     ):
-        parts = split_multi_part_query(clean)
-        if len(parts) >= 2:
-            return "multi_part", "complex", parts
+        return "multi_part", "complex", parts
 
     # Two distinct technical codes in one question often indicate multi-document/part lookup.
     if len(ids) >= 2:

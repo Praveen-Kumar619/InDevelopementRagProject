@@ -192,6 +192,12 @@ class HybridRetriever:
 
         if cfg.mode in ("dense", "hybrid", "hybrid_rerank"):
             t0 = time.perf_counter()
+            if corpus_revision is None and hasattr(self.store, "get_corpus_revision"):
+                corpus_revision = int(
+                    self.store.get_corpus_revision(
+                        tenant_id=tenant, retrieval_profile=profile
+                    )
+                )
             q_vec = self.embedder.embed_query(query)
             limit = cfg.top_k if cfg.mode == "dense" else cfg.dense_k
             dense_results = validate_candidate_scope(
