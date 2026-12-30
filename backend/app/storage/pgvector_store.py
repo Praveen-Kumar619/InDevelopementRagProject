@@ -249,11 +249,40 @@ class PgVectorStore:
         connection: Any,
         *,
         expected_dimension: int = DEFAULT_EMBEDDING_DIMENSION,
+        corpus_namespace: str | None = None,
     ) -> None:
         if expected_dimension < 1:
             raise ValueError("expected_dimension must be >= 1.")
         self._conn = connection
         self.expected_dimension = expected_dimension
+        self._explicit_namespace = (
+            corpus_namespace.strip()
+            if isinstance(corpus_namespace, str) and corpus_namespace.strip()
+            else None
+        )
+
+    def get_corpus_namespace(self) -> str:
+        """Return a credential-free SHA-256 identity for `(host, port, database, schema)`.
+
+        Prevents cached BM25 indexes from being shared across different databases
+        or schemas that happen to have identical `(tenant_id, retrieval_profile, revision)`.
+        """
+        import hashlib
+
+        if self._explicit_namespace is not None:
+            raw = f"explicit:{self._explicit_namespace}"
+            return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+        info = getattr(self._conn, "info", None)
+        host = str(getattr(info, "host", "") or "")
+        port = str(getattr(info, "port", "") or "")
+        with self._conn.cursor() as cur:
+            cur.execute("SELECT current_database(), current_schema();")
+            row = cur.fetchone()
+        db_name = str(row[0] or "") if row else ""
+        schema_name = str(row[1] or "") if row else ""
+        raw = f"{host}|{port}|{db_name}|{schema_name}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def initialize_schema(self, schema_path: Path = SCHEMA_PATH) -> None:
         """Apply schema.sql idempotently."""

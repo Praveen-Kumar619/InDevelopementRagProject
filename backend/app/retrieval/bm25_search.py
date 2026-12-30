@@ -17,7 +17,7 @@ from app.storage.pgvector_store import TenantIsolationError, require_tenant_id
 # (e.g. 'sev-1', 'err-pgv-409', 'fido2', 'tls-1.3-strict', accented letters).
 _TOKEN_RE = re.compile(r"[^\W_]+(?:[-_][^\W_]+)*", re.UNICODE)
 
-BM25CacheKey = tuple[str, str, bool, str, str, bool]
+BM25CacheKey = tuple[str, str, str, bool, str, str, bool]
 
 
 def tokenize_bm25(text: str) -> list[str]:
@@ -77,6 +77,7 @@ class BM25Index:
         model_revision: str | None = None,
         strict_profile: bool = True,
         corpus_revision: int | None = None,
+        corpus_namespace: str = "",
     ) -> None:
         self.tenant_id = require_tenant_id(tenant_id)
         self.retrieval_profile = retrieval_profile.strip() or "default"
@@ -87,6 +88,7 @@ class BM25Index:
         )
         self.strict_profile = bool(strict_profile)
         self.corpus_revision = corpus_revision
+        self.corpus_namespace = corpus_namespace.strip() if isinstance(corpus_namespace, str) else ""
 
         seen_ids: set[str] = set()
         validated: list[BM25ChunkRecord] = []
@@ -131,6 +133,7 @@ class BM25Index:
             model_name=self.model_name,
             model_revision=self.model_revision,
             strict_profile=self.strict_profile,
+            corpus_namespace=self.corpus_namespace,
         )
 
     def search(self, query: str, *, top_k: int = 20) -> list[SearchResult]:
@@ -195,9 +198,11 @@ def make_bm25_cache_key(
     model_name: str | None = None,
     model_revision: str | None = None,
     strict_profile: bool = True,
+    corpus_namespace: str = "",
 ) -> BM25CacheKey:
-    """Build a canonical cache key covering every corpus eligibility setting."""
+    """Build a canonical cache key covering DB/schema namespace and corpus eligibility."""
     return (
+        corpus_namespace.strip() if isinstance(corpus_namespace, str) else "",
         require_tenant_id(tenant_id),
         retrieval_profile.strip() or "default",
         bool(include_incomplete),
@@ -234,6 +239,7 @@ class BM25IndexManager:
         model_name: str | None = None,
         model_revision: str | None = None,
         strict_profile: bool = True,
+        corpus_namespace: str = "",
     ) -> BM25Index | None:
         key = make_bm25_cache_key(
             tenant_id=tenant_id,
@@ -242,6 +248,7 @@ class BM25IndexManager:
             model_name=model_name,
             model_revision=model_revision,
             strict_profile=strict_profile,
+            corpus_namespace=corpus_namespace,
         )
         with self._lock:
             return self._indexes.get(key)
@@ -261,6 +268,7 @@ class BM25IndexManager:
         model_name: str | None = None,
         model_revision: str | None = None,
         strict_profile: bool = True,
+        corpus_namespace: str = "",
     ) -> int:
         key = make_bm25_cache_key(
             tenant_id=tenant_id,
@@ -269,6 +277,7 @@ class BM25IndexManager:
             model_name=model_name,
             model_revision=model_revision,
             strict_profile=strict_profile,
+            corpus_namespace=corpus_namespace,
         )
         with self._lock:
             return self._build_counts.get(key, 0)
@@ -277,8 +286,10 @@ class BM25IndexManager:
         self,
         tenant_id: str,
         retrieval_profile: str | None = None,
+        *,
+        corpus_namespace: str | None = None,
     ) -> None:
-        """Invalidate cached indexes for a tenant (and optionally a specific profile)."""
+        """Invalidate cached indexes for a tenant (and optionally profile/namespace)."""
         tenant = require_tenant_id(tenant_id)
         target_profile = (
             retrieval_profile.strip() or "default"
@@ -289,7 +300,9 @@ class BM25IndexManager:
             keys = [
                 k
                 for k in self._indexes
-                if k[0] == tenant and (target_profile is None or k[1] == target_profile)
+                if k[1] == tenant
+                and (target_profile is None or k[2] == target_profile)
+                and (corpus_namespace is None or k[0] == corpus_namespace)
             ]
             for k in keys:
                 del self._indexes[k]
@@ -323,13 +336,14 @@ class BM25IndexManager:
                 by_id[c.chunk_id] = c
             updated = BM25Index(
                 list(by_id.values()),
-                tenant_id=key[0],
-                retrieval_profile=key[1],
-                include_incomplete=key[2],
-                model_name=key[3] or None,
-                model_revision=key[4] or None,
-                strict_profile=key[5],
+                tenant_id=key[1],
+                retrieval_profile=key[2],
+                include_incomplete=key[3],
+                model_name=key[4] or None,
+                model_revision=key[5] or None,
+                strict_profile=key[6],
                 corpus_revision=existing.corpus_revision if existing is not None else None,
+                corpus_namespace=key[0],
             )
             self._indexes[key] = updated
             return updated
@@ -369,13 +383,14 @@ class BM25IndexManager:
             ]
             updated = BM25Index(
                 remaining,
-                tenant_id=key[0],
-                retrieval_profile=key[1],
-                include_incomplete=key[2],
-                model_name=key[3] or None,
-                model_revision=key[4] or None,
-                strict_profile=key[5],
+                tenant_id=key[1],
+                retrieval_profile=key[2],
+                include_incomplete=key[3],
+                model_name=key[4] or None,
+                model_revision=key[5] or None,
+                strict_profile=key[6],
                 corpus_revision=existing.corpus_revision,
+                corpus_namespace=key[0],
             )
             self._indexes[key] = updated
             return updated
@@ -392,6 +407,15 @@ class BM25IndexManager:
         strict_profile: bool = True,
     ) -> tuple[BM25Index, bool]:
         """Return `(BM25Index, cache_hit)` synchronized with committed DB corpus revision."""
+        namespace = ""
+        if hasattr(store, "get_corpus_namespace"):
+            raw_ns = store.get_corpus_namespace()
+            if isinstance(raw_ns, str):
+                namespace = raw_ns.strip()
+        if not namespace:
+            # Fail closed against cross-store cache aliasing for fakes without namespaces.
+            namespace = f"obj:{id(store)}"
+
         key = make_bm25_cache_key(
             tenant_id=tenant_id,
             retrieval_profile=retrieval_profile,
@@ -399,8 +423,9 @@ class BM25IndexManager:
             model_name=model_name,
             model_revision=model_revision,
             strict_profile=strict_profile,
+            corpus_namespace=namespace,
         )
-        tenant, profile, inc_incomplete, m_name, m_rev, strict = key
+        ns, tenant, profile, inc_incomplete, m_name, m_rev, strict = key
         clean_model = m_name or None
         clean_rev = m_rev or None
 
@@ -436,14 +461,13 @@ class BM25IndexManager:
                 model_revision=clean_rev,
                 strict_profile=strict,
                 corpus_revision=snapshot_rev,
+                corpus_namespace=ns,
             )
             with self._lock:
                 self._build_counts[key] = self._build_counts.get(key, 0) + 1
                 existing = self._indexes.get(key)
                 if existing is not None and existing.corpus_revision is not None:
                     if existing.corpus_revision > snapshot_rev:
-                        # A strictly newer committed snapshot was published while we built;
-                        # never overwrite it with a stale build.
                         return existing, False
                 self._indexes[key] = built
                 return built, False
@@ -467,6 +491,7 @@ class BM25IndexManager:
             model_revision=clean_rev,
             strict_profile=strict,
             corpus_revision=None,
+            corpus_namespace=ns,
         )
         with self._lock:
             self._build_counts[key] = self._build_counts.get(key, 0) + 1

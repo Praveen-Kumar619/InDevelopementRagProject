@@ -1,0 +1,4 @@
+Access & Authentication Standard (Active)
+Production SSH access on host SSH-PROD-01 requires FIDO2 hardware authentication keys.
+API service tokens must rotate every 30 days via policy TOK-ROT-30.
+Password-only logins are strictly prohibited for privileged accounts.

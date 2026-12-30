@@ -3,7 +3,8 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1: Milestones 1–7.1; Phase 2 & 2.1: Milestones 8–14; Phase 3: Milestones 1–7; Phase 3.1: Hardening Milestones 1–7):**
+**Implemented and verified (Phase 1: Milestones 1–7.1; Phase 2 & 2.1: Milestones 8–14; Phase 3 & 3.1; Phase 4: Stateful Agentic RAG with LangChain & LangGraph):**
+- **Phase 4 Agentic RAG (`backend/app/agentic/`):** Genuine `langchain-core==1.9.8` (`Document`, `BaseRetriever`, `BaseChatModel`, `ChatPromptTemplate`) and `langgraph==1.3.6` (`StateGraph` + `InMemorySaver` tenant-scoped checkpointing) orchestrating 11 nodes: query analysis, rewriting/decomposition, adaptive routing (`fixed`/`heuristic`/`llm_adaptive`), revision-aware multi-query retrieval, conditional cross-encoder reranking, relevance/sufficiency grading, bounded corrective retrieval, grounded generation, deterministic + optional LLM citation/grounding validation, and safe abstention with structured execution traces and CLI (`python -m app.agentic.service`).
 - Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
 - Local **Tesseract OCR** (`pytesseract==0.3.13`, `Pillow==13.0.0`, optional fallback for scanned/mixed PDFs and images, blank-page detection, CER/WER evaluation)
 - Structured **table extraction** for PDF (PyMuPDF `find_tables()`) and DOCX, header-aware row serialization, and row-boundary oversized table splitting
@@ -17,7 +18,7 @@ A local-first, zero-cost knowledge assistant, built step by step for learning.
 - Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
 - End-to-end basic local RAG generation with Ollama (`backend/app/generation/`): loopback-only endpoint enforcement (blocks remote hosts, redirects, and proxies by default), defense-in-depth generation-boundary tenant checks, XML-delimited `<source>` context builder (dedupes chunk IDs, skips empty chunks, honors char budget), strict `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`), rejection of empty/uncited/unknown-citation/mixed-abstention/truncated outputs, standardized abstention, and full citation metadata. *(Note: valid `[S#]` references verify reference integrity only, not automated semantic faithfulness.)*
 
-**Not yet implemented:** LangGraph agentic orchestration (Phase 4), full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
+**Not yet implemented:** RAGAS automated evaluation (Phase 5), full enterprise auth/RBAC/PostgreSQL RLS (Phase 6), FastAPI/React UI, or Azure/Kubernetes deployment.
 
 ## Setup (verified with Python 3.13.5 on Windows)
 From the project root:
@@ -65,6 +66,11 @@ From the project root:
 ## Offline Mode
 After downloading `sentence-transformers/all-MiniLM-L6-v2` once, pass `--offline` to CLI commands (or set `$env:HF_HUB_OFFLINE = "1"` / `export HF_HUB_OFFLINE=1`). This passes `local_files_only=True` to Sentence Transformers so no remote model repository calls are made.
 
+## Run Phase 4 Stateful Agentic RAG (LangChain + LangGraph)
+    cd backend
+    python -m app.agentic.service --tenant-id phase2-demo --retrieval-profile phase21-token --query "How much paid sick leave is available?" --routing-policy heuristic --offline --cpu --trace
+    python -m app.agentic.service --tenant-id phase2-demo --retrieval-profile phase21-token --query "How many annual leave days do full-time employees receive?" --query "What about part-time employees?" --thread-id demo-conv --offline --cpu --trace
+
 ## Run End-to-End Basic RAG (Milestone 7)
 Requires a running local Ollama server (tested with `ollama 0.40.26` and `llama3:latest`):
 
@@ -85,7 +91,7 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
     $env:OLLAMA_CPU = "1"
     python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **137** — all passing, including 18 new Phase 3.1 hardening regression tests.)*
+*(Total unique tests: **145** — all passing, including 18 Phase 3.1 hardening tests and 8 Phase 4 LangChain/LangGraph + live E2E tests.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

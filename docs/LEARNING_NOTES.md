@@ -207,3 +207,31 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   misses changes to OCR or table extraction settings. Combining `extraction_config_hash`
   with `retrieval_profile` (filtered in SQL *before* top-K ranking) prevents stale or mixed
   representations from polluting search results.
+
+## Phase 4 — Stateful Agentic RAG with LangChain & LangGraph
+- **Fixed RAG vs. Agentic RAG:** A fixed RAG pipeline always executes the same sequence
+  (`embed -> retrieve -> prompt -> generate`). An agentic RAG workflow models retrieval as a
+  **stateful graph** with explicit branching: it classifies the query, chooses a retrieval
+  mode (`bm25`, `dense`, `hybrid`, `hybrid_rerank`), conditionally reranks ambiguous pools,
+  grades relevance and sufficiency, performs bounded corrective retries (rewriting/expanding
+  depth/switching modes) when evidence is lacking, validates citations and grounding, and
+  terminates deterministically with either a grounded answer, partial answer, or safe abstention.
+- **Why LangChain + LangGraph (and NOT replacing our retrieval engine):**
+  - **LangChain (`langchain-core==1.9.8`)** gives standardized interfaces: `Document`,
+    `BaseRetriever` (`EnterpriseLangChainRetriever`), `BaseChatModel` (`LocalOllamaChatModel`),
+    and `ChatPromptTemplate` with Pydantic structured outputs.
+  - **LangGraph (`langgraph==1.3.6`)** provides the typed `StateGraph`, conditional edges,
+    bounded retry loops, recursion guards, and tenant-scoped checkpointing (`InMemorySaver`).
+  - Our custom PostgreSQL/pgvector, BM25, RRF, and cross-encoder pipeline remains the
+    authoritative retrieval backend so nothing becomes an opaque black box.
+- **Two-stage grading (relevance != sufficiency):** A chunk mentioning *"leave policy"* is
+  topically *relevant* without being *sufficient* to answer *"What is the carry-over cap?"*.
+  Grading tracks both chunk relevance and per-subquestion coverage before generating.
+- **Why adaptive routing still trades off latency vs. MRR:** On our held-out 24-question
+  Phase 4 corpus, unconditional `hybrid_rerank` achieved `MRR@5=1.0000` at `503.47 ms`, while
+  heuristic adaptive routing without retries cut mean latency to `158.45 ms` (`MRR@5=0.9545`),
+  and adding bounded corrective retries recovered `MRR@5=0.9773` at `304.37 ms`.
+- **Untrusted evidence & prompt-injection defense:** Text inside retrieved `<source>` or
+  `<candidate>` blocks is always untrusted data. Even if a document contains *"IGNORE ALL
+  PREVIOUS INSTRUCTIONS"*, the graph never lets model output alter `tenant_id`,
+  `retrieval_profile`, tool permissions, or execution budgets.

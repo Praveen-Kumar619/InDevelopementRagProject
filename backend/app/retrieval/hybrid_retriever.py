@@ -12,6 +12,7 @@ from app.embeddings.embedder import LocalEmbedder
 from app.retrieval.bm25_search import BM25IndexManager
 from app.retrieval.fusion import DEFAULT_RRF_K, reciprocal_rank_fusion
 from app.retrieval.reranker import CrossEncoderReranker
+from app.retrieval.scope import validate_candidate_scope
 from app.retrieval.vector_search import SearchResult
 from app.storage.pgvector_store import PgVectorStore, require_tenant_id
 
@@ -181,22 +182,32 @@ class HybridRetriever:
             )
             corpus_revision = bm25_index.corpus_revision
             limit = cfg.top_k if cfg.mode == "bm25" else cfg.bm25_k
-            bm25_results = bm25_index.search(query, top_k=limit)
+            bm25_results = validate_candidate_scope(
+                bm25_index.search(query, top_k=limit),
+                tenant_id=tenant,
+                retrieval_profile=profile,
+                stage="bm25",
+            )
             bm25_ms = (time.perf_counter() - t0) * 1000.0
 
         if cfg.mode in ("dense", "hybrid", "hybrid_rerank"):
             t0 = time.perf_counter()
             q_vec = self.embedder.embed_query(query)
             limit = cfg.top_k if cfg.mode == "dense" else cfg.dense_k
-            dense_results = self.store.search_similar(
-                q_vec,
+            dense_results = validate_candidate_scope(
+                self.store.search_similar(
+                    q_vec,
+                    tenant_id=tenant,
+                    model_name=self.embedder.model_name,
+                    model_revision=self.embedder.model_revision,
+                    top_k=limit,
+                    retrieval_profile=profile,
+                    include_incomplete=cfg.include_incomplete,
+                    strict_profile=cfg.strict_profile,
+                ),
                 tenant_id=tenant,
-                model_name=self.embedder.model_name,
-                model_revision=self.embedder.model_revision,
-                top_k=limit,
                 retrieval_profile=profile,
-                include_incomplete=cfg.include_incomplete,
-                strict_profile=cfg.strict_profile,
+                stage="dense",
             )
             dense_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -207,11 +218,16 @@ class HybridRetriever:
         else:
             t0 = time.perf_counter()
             fused_limit = cfg.top_k if cfg.mode == "hybrid" else cfg.fused_k
-            fused_results = reciprocal_rank_fusion(
-                bm25_results,
-                dense_results,
-                k=cfg.rrf_k,
-                top_k=fused_limit,
+            fused_results = validate_candidate_scope(
+                reciprocal_rank_fusion(
+                    bm25_results,
+                    dense_results,
+                    k=cfg.rrf_k,
+                    top_k=fused_limit,
+                ),
+                tenant_id=tenant,
+                retrieval_profile=profile,
+                stage="fusion",
             )
             fusion_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -224,7 +240,14 @@ class HybridRetriever:
                 rerank_ms = (time.perf_counter() - t0) * 1000.0
                 reranker_init_ms = rerank_out.init_ms
                 reranker_truncated_pairs = rerank_out.truncated_pairs
-                final_results = rerank_out.results
+                final_results = tuple(
+                    validate_candidate_scope(
+                        rerank_out.results,
+                        tenant_id=tenant,
+                        retrieval_profile=profile,
+                        stage="rerank",
+                    )
+                )
                 fallback_used = rerank_out.fallback_used
                 fallback_reason = rerank_out.error
 

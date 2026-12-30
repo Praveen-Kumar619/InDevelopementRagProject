@@ -113,12 +113,24 @@
   - Lifecycle experiment: cold BM25 build `18.30 ms`, warm BM25 retrieval `2.182 ms` (revision check `1.883 ms`), rebuild after ingest `17.03 ms`, rebuild after delete `14.79 ms`, reranker `load_count=1` across 5 sequential queries (cold init `481.61 ms`, warm rerank stage `68.11 ms`).
 - **Phase 3.1 Test Suite (137 unique tests, all passing):** full pytest run `136 passed` + updated `test_live_legacy_milestone_6_migration_and_provenance` (`1 passed in 3.93s`).
 
+## Completed Phase 4 (Stateful Agentic RAG with LangChain & LangGraph — Milestones 1–10)
+- **Milestone 1 — Integration hardening:** Added credential-free `PgVectorStore.get_corpus_namespace()` (SHA-256 of host/port/db/schema) to `BM25CacheKey`, and added shared fail-closed `validate_candidate_scope()` (`backend/app/retrieval/scope.py`) enforced before fusion, reranking, grading, accumulation, and generation.
+- **Milestone 2 — Genuine LangChain integration (`langchain-core==1.9.8`):** Added `EnterpriseLangChainRetriever` (`BaseRetriever` returning lossless `Document` objects) in `backend/app/retrieval/langchain_adapter.py`, and `LocalOllamaChatModel` (`BaseChatModel` preserving loopback-only transport, redirect/proxy blocks, timeout, and truncation metadata) + `invoke_structured_prompt()` in `backend/app/generation/langchain_ollama.py`.
+- **Milestones 3–8 — LangGraph `StateGraph` (`langgraph==1.3.6`, `backend/app/agentic/`):** Modular 11-node stateful graph (`analyze_query`, `rewrite_query`, `route_retrieval`, `retrieve_evidence`, `conditional_rerank`, `grade_evidence`, `check_sufficiency`, `plan_corrective_retrieval`, `generate_answer`, `validate_answer`, `finalize`) with typed `AgenticRAGState`, bounded execution budgets, heuristic/fixed/LLM-adaptive routing, deterministic + LLM rewriting & decomposition, rank-based multi-query RRF accumulation, corpus revision reset across retries, batched grading & sufficiency checks, deterministic + optional LLM grounding validation, tenant-scoped `InMemorySaver` checkpointing (`{tenant}:{profile}:{thread_id}`), structured traces, and CLI (`python -m app.agentic.service`).
+- **Milestone 9 — Phase 4 challenge corpus & benchmark (`docs/phase4_benchmark_results.json`, `docs/phase4_query_results.json`):** 12 synthetic docs, 8 tuning / 24 held-out eval questions (exact IDs, vocab mismatch, paraphrases, multi-doc, comparison, version conflict, hard negatives, follow-up, unsupported, prompt injection).
+  - `A_dense_baseline`: Hit@5=`1.0000`, MRR@5=`0.9773`, mean `34.96 ms`, rerank `0%`.
+  - `B_hybrid_rerank_baseline`: Hit@5=`1.0000`, MRR@5=`1.0000`, mean `503.47 ms`, rerank `100%`.
+  - `C_adaptive_no_retry`: Hit@5=`1.0000`, MRR@5=`0.9545`, mean `158.45 ms`, 2/2 abstentions, rerank `75%`.
+  - `D_full_agentic_heuristic`: Hit@5=`1.0000`, MRR@5=`0.9773`, mean `304.37 ms`, avg attempts `1.25`, 2/2 abstentions, rerank `75%`.
+- **Phase 4 Test Suite (145 unique tests, all passing):** full run `141 passed, 4 failed` (test caller updates for new `corpus_namespace` key, disjoint tokens, and `Citation` kwargs) + 4/4 re-run passing; includes live E2E PostgreSQL → LangGraph → Ollama test (`test_live_e2e_postgres_langgraph_ollama_agentic_rag`).
+
 ## Planned (not yet implemented)
-- Phase 4+: Genuine LangChain/LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
+- Phase 5+: RAGAS automated evaluation, expanded multi-document eval, enterprise auth/RBAC/PostgreSQL RLS, FastAPI, React UI, Azure/CI.
 
 ## Known limitations
-- Tenant scoping is currently application-enforced (foundational only), **not** full enterprise authentication, RBAC, document ACLs, or PostgreSQL Row-Level Security (planned for Phase 6).
-- `LangChainRetrieverAdapter` is a lightweight dict-returning compatibility wrapper, not genuine `langchain_core` `Document` integration (deferred to Phase 4).
-- Existing pre-6.1 legacy documents in the dev DB (`demo-tenant`, `test-tenant`) have `NULL model_revision` and pages marked `reconstructed_legacy_chunks`; they are intentionally excluded from verified-revision search until explicitly re-indexed.
-- Evaluation datasets (`eval_phase2_v2`, `eval_phase3_challenge`) are small synthetic corpora and do not yet demonstrate multi-document reasoning or large-scale hybrid superiority (deferred to Phases 4–5 and 8).
-- Exact pgvector cosine scan is used; ANN indexes (HNSW / IVFFlat) are deferred until Phase 8 benchmarking.
+- Tenant scoping and checkpoint ownership are application-enforced (not full auth, RBAC, document ACLs, or PostgreSQL RLS — Phase 6).
+- `InMemorySaver` checkpointing is process-local and non-persistent across restarts.
+- `LangChainRetrieverAdapter` in `hybrid_retriever.py` remains as a deprecated dict wrapper for backward compatibility; use `EnterpriseLangChainRetriever` for real `Document` objects.
+- Phase 4 benchmark uses a deterministic fake LLM for fast controlled routing/retrieval evaluation; real Ollama E2E is verified separately by `test_live_e2e_postgres_langgraph_ollama_agentic_rag`.
+- Small synthetic evaluation corpora; comprehensive multi-document RAGAS evaluation is deferred to Phase 5.
+- Exact pgvector cosine scan (ANN indexes deferred to Phase 8).

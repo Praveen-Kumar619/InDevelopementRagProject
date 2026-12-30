@@ -192,3 +192,30 @@
     `tokenize_bm25()` uses Unicode word characters while preserving compound technical
     identifiers (`SEV-1`, `ERR-PGV-409`) and sub-tokens. Corpora with zero indexable tokens skip
     `BM25Okapi` initialization to avoid division-by-zero crashes.
+47. **Credential-free DB/schema namespace for BM25 cache sharing (Phase 4 M1):**
+    `PgVectorStore.get_corpus_namespace()` hashes `(host, port, current_database(), current_schema())`
+    with SHA-256 (never exposing credentials) and includes it in `BM25CacheKey`, preventing
+    `HybridRetriever.with_store()` from aliasing cached indexes across different databases or
+    schemas that happen to share identical `(tenant_id, retrieval_profile, revision)`.
+48. **Shared fail-closed candidate scope validation (Phase 4 M1):**
+    `validate_candidate_scope()` (`backend/app/retrieval/scope.py`) verifies `tenant_id`,
+    `retrieval_profile`, `chunk_id`, `document_id`, `document_version`, and identity consistency
+    before fusion, reranking, evidence grading, graph accumulation, and generation.
+49. **Genuine LangChain adapters wrapping local-first services (Phase 4 M2):**
+    Pinned `langchain-core==1.9.8` and `langgraph==1.3.6`. `EnterpriseLangChainRetriever`
+    subclasses `BaseRetriever` returning lossless `Document` objects, and `LocalOllamaChatModel`
+    subclasses `BaseChatModel` wrapping our loopback-only stdlib `OllamaClient` (preserving
+    redirect/proxy blocking, timeouts, truncation metadata, and zero remote fallback).
+50. **Explicit 11-node LangGraph `StateGraph` with bounded budgets (Phase 4 M3–M8):**
+    `AgenticRAGService` orchestrates query analysis, rewriting/decomposition, routing,
+    revision-aware multi-query retrieval (rank-based RRF merging), conditional cross-encoder
+    reranking, relevance/sufficiency grading, corrective retry planning, grounded generation,
+    deterministic + optional LLM grounding validation, and finalization/abstention. All loops
+    terminate deterministically via `max_retrieval_rounds`, `max_query_rewrites`,
+    `max_generation_attempts`, `max_validation_rounds`, `max_model_calls`,
+    `max_graph_steps` (`recursion_limit`), and `max_wall_clock_seconds`.
+51. **Tenant-scoped checkpoint ownership & conversation hygiene (Phase 4 M8):**
+    `InMemorySaver` checkpoint keys are prefixed with `{tenant_id}:{retrieval_profile}:{thread_id}`
+    and enforced by `_thread_owners` (failing closed with `TenantIsolationError` on mismatch).
+    Prior assistant turns serve only as bounded follow-up context; every turn retrieves fresh
+    authorized evidence from PostgreSQL/BM25.

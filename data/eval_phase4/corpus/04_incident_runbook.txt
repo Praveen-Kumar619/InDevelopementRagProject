@@ -1,0 +1,5 @@
+Incident Response Runbook
+SEV-1 critical outages require acknowledgment within 15 minutes and status updates every 30 minutes.
+SEV-2 high-severity incidents require acknowledgment within 60 minutes.
+Error code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.
+Error code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.

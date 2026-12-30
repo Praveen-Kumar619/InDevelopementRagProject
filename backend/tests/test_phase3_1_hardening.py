@@ -159,7 +159,7 @@ def test_m1_concurrent_stale_build_cannot_overwrite_newer_revision() -> None:
     allow_rev1_finish.set()
     t_slow.join(timeout=5.0)
 
-    cached = mgr.get("t1", "p1")
+    cached = mgr.get("t1", "p1", corpus_namespace=f"obj:{id(store)}")
     assert cached is not None
     assert cached.corpus_revision == 2
     assert [r.chunk_id for r in cached.search("fresh")] == ["new"]
@@ -210,7 +210,11 @@ def test_m1_live_bm25_revision_invalidation_ingestion_delete_update_rollback_and
         assert not hit1
         assert [r.chunk_id for r in idx1.search("ALPHA-SIGMA-100")] != []
         builds_after_init = mgr.build_count(
-            "t1", "p1", model_name=embedder.model_name, model_revision=embedder.model_revision
+            "t1",
+            "p1",
+            model_name=embedder.model_name,
+            model_revision=embedder.model_revision,
+            corpus_namespace=store1.get_corpus_namespace(),
         )
         assert builds_after_init == 1
 

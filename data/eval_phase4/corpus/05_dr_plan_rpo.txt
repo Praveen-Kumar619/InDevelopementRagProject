@@ -1,0 +1,3 @@
+Disaster Recovery Plan — Part A: Recovery Point Objective
+Primary PostgreSQL WAL archives replicate every 60 seconds to local NVMe snapshots.
+The mandatory recovery point objective is RPO-60S.

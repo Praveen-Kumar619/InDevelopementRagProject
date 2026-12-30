@@ -1,0 +1,3 @@
+Disaster Recovery Plan — Part B: Recovery Time Objective
+Quarterly failover drills must restore full service availability within 20 minutes.
+The mandatory recovery time objective is RTO-20M.
