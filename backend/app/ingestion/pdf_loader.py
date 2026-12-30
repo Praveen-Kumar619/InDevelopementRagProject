@@ -8,17 +8,19 @@ from pathlib import Path
 
 import pymupdf
 
+from app.ingestion.exceptions import DocumentLoadError
 
-class PDFLoadError(Exception):
+
+class PDFLoadError(DocumentLoadError):
     """Raised when a file cannot be read as a PDF."""
 
 
 @dataclass(frozen=True)
 class PageRecord:
-    """The text of one page, plus identity and citation metadata."""
+    """The text of one source unit (page, section, line range, etc.), plus identity and citation metadata."""
 
     document_name: str
-    page_number: int  # 1 = first page of the file
+    page_number: int  # 1-indexed unit order (physical page for PDFs)
     total_pages: int
     text: str
     document_id: str = ""
@@ -26,6 +28,11 @@ class PageRecord:
     document_version: int = 1
     tenant_id: str = "default"
     raw_text: str | None = None
+    file_format: str = "pdf"
+    source_unit_type: str = "page"
+    source_location: str | None = None
+    section_title: str | None = None
+    extraction_method: str = "native_pdf"
 
 
 def compute_file_hash(path: Path, chunk_size: int = 65536) -> str:

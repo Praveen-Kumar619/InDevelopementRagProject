@@ -120,3 +120,26 @@
     Context chunks are wrapped in `<source id="S#" document="..." page="...">...</source>`,
     deduplicated by `chunk_id`, and sanitized against embedded `</source>` tags. This reduces
     accidental delimiter confusion but does not eliminate prompt injection.
+33. **Unified `DocumentLoaderRegistry` & format-accurate `SourceLocation` (Milestone 8):**
+    Instead of separate pipelines per file type, all loaders emit `LoadedDocument` -> `SourceUnit`
+    with explicit `SourceLocation` (`page`, `paragraph`, `line_range`, `image`, `table`).
+    `SourceUnit.to_page_record()` preserves backward compatibility with `PgVectorStore` and
+    `migrations.py` (`004_milestone_8_unified_sources`) without inventing fake page numbers for
+    DOCX or TXT files.
+34. **Optional local Tesseract OCR & conservative PDF fallback (Milestone 10):**
+    `PDFLoader` checks native character density first (`min_native_chars=25`) and only invokes
+    Tesseract OCR when native text is absent/insufficient and the page is not visually blank.
+    OCR remains optional (`OCRUnavailableError` if missing) so text-only environments still work.
+35. **Bounding-box table deduplication & header-aware row serialization (Milestone 11):**
+    PDF tables detected via PyMuPDF `find_tables()` have their bounding boxes excluded from
+    `get_text("blocks")` so table cells are not indexed twice. Rows are serialized as
+    `Row N: Header: Value; ...` and oversized tables split at row boundaries with repeated headers.
+36. **Real-tokenizer chunking & config-aware deduplication (Milestones 12–13):**
+    `ChunkerConfig` + `chunk_pages_with_strategy()` unify `fixed`, `token`, `recursive`, and
+    `semantic` strategies. `documents` includes `chunking_strategy` and `chunking_config_hash`
+    (`005_milestone_12_chunking_config`) so changing chunking settings re-indexes cleanly rather
+    than colliding with or falsely skipping stale representations.
+37. **Recommended default strategy based on measured data (Milestone 14):**
+    `token` chunking (or `recursive` for long structured docs) is recommended over `semantic`
+    because `semantic` produced lower Recall@3 (0.8947 vs 0.9474) and MRR@5 (0.9079 vs 0.9211)
+    on our 20-doc corpus while taking 843.36 ms vs 7.55 ms for `token`.

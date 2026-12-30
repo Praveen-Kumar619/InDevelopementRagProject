@@ -23,6 +23,12 @@ class Chunk:
     tenant_id: str
     page_number: int
     text: str
+    file_format: str = "pdf"
+    source_unit_type: str = "page"
+    source_location: str | None = None
+    section_title: str | None = None
+    chunking_strategy: str = "fixed"
+    token_count: int | None = None
 
 
 def split_text(text: str, size: int, overlap: int) -> list[str]:
@@ -83,6 +89,11 @@ def chunk_pages(
                     tenant_id=page.tenant_id,
                     page_number=page.page_number,
                     text=piece,
+                    file_format=page.file_format,
+                    source_unit_type=page.source_unit_type,
+                    source_location=page.source_location or f"page {page.page_number}",
+                    section_title=page.section_title,
+                    chunking_strategy="fixed",
                 )
             )
     return chunks

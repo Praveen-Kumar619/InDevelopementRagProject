@@ -1,5 +1,6 @@
 """Prompt templates, bounded context construction, and strict citation parsing."""
 
+import html
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -60,6 +61,8 @@ class Citation:
     page_number: int
     chunk_id: str
     score: float
+    file_format: str = "pdf"
+    source_location: str | None = None
 
 
 def _sanitize_source_text(text: str) -> str:
@@ -67,6 +70,12 @@ def _sanitize_source_text(text: str) -> str:
     cleaned = _CLOSING_SOURCE_TAG_RE.sub("[/source]", text)
     cleaned = _OPENING_SOURCE_TAG_RE.sub("[source", cleaned)
     return cleaned
+
+
+def _sanitize_attr(value: str) -> str:
+    """Escape untrusted metadata for safe inclusion inside XML-like attributes."""
+    cleaned = " ".join(value.split())
+    return html.escape(cleaned, quote=True)
 
 
 def build_context_and_citations(
@@ -95,10 +104,15 @@ def build_context_and_citations(
         if not raw_text:
             continue
         safe_text = _sanitize_source_text(raw_text)
-        safe_doc = res.document_name.replace('"', "'")
+        safe_doc = _sanitize_attr(res.document_name)
         label = f"S{len(citations) + 1}"
+        if res.file_format != "pdf" and res.source_location:
+            safe_loc = _sanitize_attr(res.source_location)
+            loc_attr = f'location="{safe_loc}"'
+        else:
+            loc_attr = f'page="{res.page_number}"'
         block = (
-            f'<source id="{label}" document="{safe_doc}" page="{res.page_number}">\n'
+            f'<source id="{label}" document="{safe_doc}" {loc_attr}>\n'
             f"{safe_text}\n"
             "</source>"
         )
@@ -119,6 +133,8 @@ def build_context_and_citations(
                 page_number=res.page_number,
                 chunk_id=res.chunk_id,
                 score=res.score,
+                file_format=res.file_format,
+                source_location=res.source_location,
             )
         )
 

@@ -361,6 +361,63 @@ def _apply_003_provenance(cur: Any) -> None:
     )
 
 
+def _apply_004_unified_sources(cur: Any) -> None:
+    """Add backward-compatible multi-format source metadata columns."""
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS file_format TEXT NOT NULL DEFAULT 'pdf';"
+    )
+    cur.execute(
+        "ALTER TABLE document_pages ADD COLUMN IF NOT EXISTS source_unit_type TEXT NOT NULL DEFAULT 'page';"
+    )
+    cur.execute(
+        "ALTER TABLE document_pages ADD COLUMN IF NOT EXISTS source_location TEXT;"
+    )
+    cur.execute(
+        "ALTER TABLE document_pages ADD COLUMN IF NOT EXISTS section_title TEXT;"
+    )
+    cur.execute(
+        "ALTER TABLE document_pages ADD COLUMN IF NOT EXISTS extraction_method TEXT NOT NULL DEFAULT 'native_pdf';"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS file_format TEXT NOT NULL DEFAULT 'pdf';"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS source_unit_type TEXT NOT NULL DEFAULT 'page';"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS source_location TEXT;"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS section_title TEXT;"
+    )
+
+
+def _apply_005_chunking_config(cur: Any) -> None:
+    """Add chunking_strategy and chunking_config_hash to documents and dedup index."""
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS chunking_strategy TEXT NOT NULL DEFAULT 'fixed';"
+    )
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS chunking_config_hash TEXT NOT NULL DEFAULT '';"
+    )
+    cur.execute("DROP INDEX IF EXISTS uq_documents_tenant_content_config;")
+    cur.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_content_config
+            ON documents (
+                tenant_id,
+                content_hash,
+                COALESCE(model_name, ''),
+                COALESCE(model_revision, ''),
+                chunk_size,
+                chunk_overlap,
+                chunking_strategy,
+                chunking_config_hash
+            );
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -372,6 +429,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("002_milestone_6_1_integrity")
         if "003_milestone_6_1_provenance" not in report.applied_migrations:
             pending.append("003_milestone_6_1_provenance")
+        if "004_milestone_8_unified_sources" not in report.applied_migrations:
+            pending.append("004_milestone_8_unified_sources")
+        if "005_milestone_12_chunking_config" not in report.applied_migrations:
+            pending.append("005_milestone_12_chunking_config")
         return pending
 
     applied_now: list[str] = []
@@ -398,6 +459,14 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "003_milestone_6_1_provenance",
                         "Explicit text_source provenance on document_pages",
+                    ),
+                    (
+                        "004_milestone_8_unified_sources",
+                        "Multi-format source_unit_type, source_location, file_format metadata",
+                    ),
+                    (
+                        "005_milestone_12_chunking_config",
+                        "Configuration-aware deduplication with chunking_strategy and chunking_config_hash",
                     ),
                 ):
                     cur.execute(
@@ -436,6 +505,36 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("003_milestone_6_1_provenance")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("004_milestone_8_unified_sources",),
+                )
+                if cur.fetchone() is None:
+                    _apply_004_unified_sources(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "004_milestone_8_unified_sources",
+                            "Multi-format source_unit_type, source_location, file_format metadata",
+                        ),
+                    )
+                    applied_now.append("004_milestone_8_unified_sources")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("005_milestone_12_chunking_config",),
+                )
+                if cur.fetchone() is None:
+                    _apply_005_chunking_config(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "005_milestone_12_chunking_config",
+                            "Configuration-aware deduplication with chunking_strategy and chunking_config_hash",
+                        ),
+                    )
+                    applied_now.append("005_milestone_12_chunking_config")
     return applied_now
 
 

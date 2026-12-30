@@ -1,0 +1,122 @@
+{
+  "hardware": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.9",
+    "processor": "AMD64 Family 25 Model 124 Stepping 0, AuthenticAMD"
+  },
+  "model": {
+    "name": "sentence-transformers/all-MiniLM-L6-v2",
+    "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "dimension": 384,
+    "max_seq_length": 256,
+    "cold_init_ms": 24740.01
+  },
+  "dataset": {
+    "total_documents": 20,
+    "total_questions": 30,
+    "tuning_questions": 8,
+    "eval_answerable_questions": 19,
+    "eval_unsupported_questions": 3,
+    "extraction_ms": 7913.96
+  },
+  "ocr_evaluation": [
+    {
+      "document": "17_scanned_pareto_audit.pdf",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 1186.86
+    },
+    {
+      "document": "18_scanned_badge_policy.pdf",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 988.17
+    },
+    {
+      "document": "19_ocr_wifi_notice.png",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 838.33
+    },
+    {
+      "document": "20_ocr_parking_notice.png",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 803.49
+    }
+  ],
+  "chunking_comparison": [
+    {
+      "strategy": "fixed",
+      "total_chunks": 30,
+      "avg_tokens": 30.47,
+      "max_tokens": 82,
+      "token_limit_violations": 0,
+      "chunking_ms": 1.75,
+      "embedding_ms": 1082.24,
+      "total_ingestion_ms": 8997.96,
+      "recall_at_1": 0.8947,
+      "recall_at_3": 0.9474,
+      "recall_at_5": 0.9474,
+      "mrr_at_5": 0.9211,
+      "mean_retrieval_ms": 0.3472,
+      "approx_storage_kb": 52.5
+    },
+    {
+      "strategy": "token",
+      "total_chunks": 30,
+      "avg_tokens": 30.47,
+      "max_tokens": 82,
+      "token_limit_violations": 0,
+      "chunking_ms": 7.55,
+      "embedding_ms": 689.6,
+      "total_ingestion_ms": 8611.11,
+      "recall_at_1": 0.8947,
+      "recall_at_3": 0.9474,
+      "recall_at_5": 0.9474,
+      "mrr_at_5": 0.9211,
+      "mean_retrieval_ms": 0.2715,
+      "approx_storage_kb": 52.5
+    },
+    {
+      "strategy": "recursive",
+      "total_chunks": 30,
+      "avg_tokens": 30.47,
+      "max_tokens": 82,
+      "token_limit_violations": 0,
+      "chunking_ms": 14.94,
+      "embedding_ms": 591.48,
+      "total_ingestion_ms": 8520.38,
+      "recall_at_1": 0.8947,
+      "recall_at_3": 0.9474,
+      "recall_at_5": 0.9474,
+      "mrr_at_5": 0.9211,
+      "mean_retrieval_ms": 0.3455,
+      "approx_storage_kb": 52.5
+    },
+    {
+      "strategy": "semantic",
+      "total_chunks": 37,
+      "avg_tokens": 25.08,
+      "max_tokens": 82,
+      "token_limit_violations": 0,
+      "chunking_ms": 843.36,
+      "embedding_ms": 466.78,
+      "total_ingestion_ms": 9224.1,
+      "recall_at_1": 0.8947,
+      "recall_at_3": 0.8947,
+      "recall_at_5": 0.9474,
+      "mrr_at_5": 0.9079,
+      "mean_retrieval_ms": 0.2507,
+      "approx_storage_kb": 64.75
+    }
+  ]
+}

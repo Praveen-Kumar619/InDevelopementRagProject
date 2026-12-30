@@ -1,0 +1,3 @@
+Internal API Gateway Limits
+Standard tenant API keys are rate-limited to 120 requests per minute.
+Burst traffic up to 240 requests per minute is permitted for 10 seconds.

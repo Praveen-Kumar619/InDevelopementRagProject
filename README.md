@@ -3,7 +3,12 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1 complete — Milestones 1–7.1):**
+**Implemented and verified (Phase 1 complete: Milestones 1–7.1; Phase 2 complete: Milestones 8–14):**
+- Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
+- Local **Tesseract OCR** (`pytesseract==0.3.13`, `Pillow==13.0.0`, optional fallback for scanned/mixed PDFs and images, blank-page detection, CER/WER evaluation)
+- Structured **table extraction** for PDF (PyMuPDF `find_tables()` with bounding-box deduplication) and DOCX (true document-order traversal), header-aware row serialization, and row-boundary oversized table splitting
+- Four configurable **chunking strategies** (`fixed`, `token`, `recursive`, `semantic`) using the real Sentence Transformers tokenizer and configuration-aware deduplication (`005_milestone_12_chunking_config`)
+- Mixed-format **batch ingestion** (`batch_service.py`) with deterministic file discovery, continue-on-error reporting, and reproducible **20-document / 30-question comparative benchmarking** (`benchmark.py`)
 - Page-level PDF text extraction with collision-free document identity (`document_id`, SHA-256 `content_hash`, version, tenant)
 - Text cleaning with conservative compound/acronym hyphen preservation and `raw_text` retention
 - Overlapping word-boundary chunking with page-level isolation and collision-free chunk IDs
@@ -12,7 +17,7 @@ A local-first, zero-cost knowledge assistant, built step by step for learning.
 - Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
 - End-to-end basic local RAG generation with Ollama (`backend/app/generation/`): loopback-only endpoint enforcement (blocks remote hosts, redirects, and proxies by default), defense-in-depth generation-boundary tenant checks, XML-delimited `<source>` context builder (dedupes chunk IDs, skips empty chunks, honors char budget), strict `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`), rejection of empty/uncited/unknown-citation/mixed-abstention/truncated outputs, standardized abstention, and full citation metadata. *(Note: valid `[S#]` references verify reference integrity only, not automated semantic faithfulness.)*
 
-**Not yet implemented:** Advanced ingestion (DOCX, TXT, OCR, tables), BM25/hybrid/RRF/reranking, LangChain, LangGraph, full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
+**Not yet implemented:** BM25/hybrid/RRF/reranking (Phase 3), LangChain, LangGraph, full authentication/RBAC/RLS, RAGAS, FastAPI, or React frontend UI.
 
 ## Setup (verified with Python 3.13.5 on Windows)
 From the project root:
@@ -70,14 +75,15 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
 
 ## Run Tests (deduplicated marker groups)
     cd backend
-    python -m pytest -v -m "not integration and not postgres and not ollama"   # 68 unit tests (<1s)
+    python -m pytest -v -m "not integration and not postgres and not ollama and not ocr"   # 86 unit tests
     $env:HF_HUB_OFFLINE = "1"
-    python -m pytest -v -m integration                                         # 2 real offline embedding tests
-    python -m pytest -v -m "postgres and not ollama"                           # 6 isolated PostgreSQL-only tests
+    python -m pytest -v -m "integration and not postgres and not ocr"                          # 4 offline embedding tests
+    python -m pytest -v -m "ocr and not postgres"                                             # 1 live OCR evaluation test
+    python -m pytest -v -m "postgres and not ollama"                                          # 10 isolated PostgreSQL tests
     $env:OLLAMA_CPU = "1"
-    python -m pytest -v -m ollama                                              # 2 live Ollama tests (incl. pgvector->Ollama E2E)
+    python -m pytest -v -m ollama                                                             # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **78** — using `postgres and not ollama` avoids double-counting the combined E2E test.)*
+*(Total unique tests: **103** — all passing.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

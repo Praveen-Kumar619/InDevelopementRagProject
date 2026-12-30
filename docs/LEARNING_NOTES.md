@@ -161,3 +161,32 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
 - **Prompt-injection limits:** Wrapping excerpts in `<source>` tags and telling the model to
   treat them as untrusted data helps reduce accidents, but prompt instructions alone cannot
   *guarantee* immunity against adversarial prompt injection.
+
+## Phase 2 — Advanced Ingestion & Intelligent Chunking (Milestones 8–14)
+- **Document loader abstraction:** A common `DocumentLoader` interface and registry let PDF,
+  DOCX, TXT, and image files enter the exact same cleaning, chunking, embedding, storage, and
+  generation pipeline without duplicating downstream code.
+- **Source-location metadata:** A PDF has physical pages (`page 2`), a TXT file has line ranges
+  (`lines 15-23`), and a DOCX file has headings/paragraphs (`Travel Expenses, paragraphs 1-3`).
+  Preserving format-accurate locators prevents misleading citations.
+- **Native extraction vs. OCR:** Digital PDFs store selectable characters; scanned PDFs and PNG/JPEG
+  files are pixel grids that require Optical Character Recognition (Tesseract) to recover text.
+  Preprocessing (grayscale, contrast boost, EXIF orientation) helps degraded scans, while blank
+  detection avoids wasting OCR time on empty pages.
+- **CER and WER:** Character Error Rate (`edit_distance / ref_chars`) and Word Error Rate
+  (`word_edit_distance / ref_words`) measure OCR accuracy. Case/whitespace normalization
+  separates formatting differences from true character misreads.
+- **Structured table extraction:** Plain text extraction often scrambles multi-column tables.
+  Serializing rows with repeated column headers (`Row 1: Category: Meals; Daily Cap: 65 EUR`)
+  keeps each value bound to its column name during vector search.
+- **Characters vs. tokens:** Models tokenize text into subword pieces, not fixed character counts.
+  Token-aware chunking uses the *actual* embedding tokenizer so chunks never silently exceed
+  `max_seq_length` (256 tokens for `all-MiniLM-L6-v2`).
+- **Recursive vs. semantic chunking:** Recursive chunking splits along natural boundaries
+  (paragraphs -> lines -> sentences -> words). Semantic chunking embeds neighboring sentences
+  and splits where cosine similarity drops below a threshold—useful for topic shifts, but
+  slower and sensitive to thresholds on short documents.
+- **Why sophisticated chunking doesn't always win:** On our 20-document corpus, semantic
+  chunking fragmented short policy files into more chunks (37 vs 30), slightly hurting Recall@3
+  (0.8947 vs 0.9474) while adding ~100x chunking latency. Always measure before adopting
+  complex algorithms.

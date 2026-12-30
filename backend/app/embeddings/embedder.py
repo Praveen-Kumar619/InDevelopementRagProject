@@ -52,6 +52,11 @@ class EmbeddedChunk:
     normalized: bool = True
     token_count: int | None = None
     truncated: bool = False
+    file_format: str = "pdf"
+    source_unit_type: str = "page"
+    source_location: str | None = None
+    section_title: str | None = None
+    chunking_strategy: str = "fixed"
 
 
 def validate_embedding_vector(
@@ -451,6 +456,11 @@ class LocalEmbedder:
                 normalized=self.normalize_embeddings,
                 token_count=token_count,
                 truncated=False,
+                file_format=chunk.file_format,
+                source_unit_type=chunk.source_unit_type,
+                source_location=chunk.source_location,
+                section_title=chunk.section_title,
+                chunking_strategy=chunk.chunking_strategy,
             )
             for chunk, vector, token_count in zip(chunks, matrix, token_counts)
         ]

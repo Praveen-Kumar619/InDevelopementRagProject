@@ -16,11 +16,14 @@ CREATE TABLE IF NOT EXISTS documents (
     document_id UUID NOT NULL,
     document_version INTEGER NOT NULL CHECK (document_version >= 1),
     document_name TEXT NOT NULL,
+    file_format TEXT NOT NULL DEFAULT 'pdf',
     content_hash TEXT NOT NULL CHECK (length(btrim(content_hash)) > 0),
     total_pages INTEGER NOT NULL CHECK (total_pages >= 1),
     chunk_size INTEGER NOT NULL DEFAULT 800 CHECK (chunk_size >= 1),
     chunk_overlap INTEGER NOT NULL DEFAULT 150
         CHECK (chunk_overlap >= 0 AND chunk_overlap < chunk_size),
+    chunking_strategy TEXT NOT NULL DEFAULT 'fixed',
+    chunking_config_hash TEXT NOT NULL DEFAULT '',
     model_name TEXT,
     model_revision TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -36,7 +39,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_content_config
         COALESCE(model_name, ''),
         COALESCE(model_revision, ''),
         chunk_size,
-        chunk_overlap
+        chunk_overlap,
+        chunking_strategy,
+        chunking_config_hash
     );
 
 CREATE INDEX IF NOT EXISTS idx_documents_tenant_hash
@@ -51,6 +56,10 @@ CREATE TABLE IF NOT EXISTS document_pages (
     cleaned_text TEXT NOT NULL,
     text_source TEXT NOT NULL DEFAULT 'extracted'
         CHECK (text_source IN ('extracted', 'reconstructed_legacy_chunks')),
+    source_unit_type TEXT NOT NULL DEFAULT 'page',
+    source_location TEXT,
+    section_title TEXT,
+    extraction_method TEXT NOT NULL DEFAULT 'native_pdf',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, document_id, document_version, page_number),
     FOREIGN KEY (tenant_id, document_id, document_version)
@@ -65,6 +74,10 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_version INTEGER NOT NULL CHECK (document_version >= 1),
     document_name TEXT NOT NULL,
     page_number INTEGER NOT NULL CHECK (page_number >= 1),
+    file_format TEXT NOT NULL DEFAULT 'pdf',
+    source_unit_type TEXT NOT NULL DEFAULT 'page',
+    source_location TEXT,
+    section_title TEXT,
     text TEXT NOT NULL,
     model_name TEXT NOT NULL,
     model_revision TEXT,

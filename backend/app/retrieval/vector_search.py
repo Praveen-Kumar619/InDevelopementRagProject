@@ -60,6 +60,10 @@ class SearchResult:
     tenant_id: str
     page_number: int
     text: str
+    file_format: str = "pdf"
+    source_unit_type: str = "page"
+    source_location: str | None = None
+    section_title: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,6 +277,10 @@ def search_index(
             tenant_id=index.chunks[idx].tenant_id,
             page_number=index.chunks[idx].page_number,
             text=index.chunks[idx].text,
+            file_format=index.chunks[idx].file_format,
+            source_unit_type=index.chunks[idx].source_unit_type,
+            source_location=index.chunks[idx].source_location,
+            section_title=index.chunks[idx].section_title,
         )
         for rank, idx in enumerate(ranked_indices[:top_k], start=1)
     ]

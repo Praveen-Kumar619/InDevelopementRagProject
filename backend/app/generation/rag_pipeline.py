@@ -1,6 +1,7 @@
 """End-to-end basic local RAG pipeline with tenant guards and strict citation validation."""
 
 import argparse
+import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -259,6 +260,25 @@ def answer_from_results(
             validation_reason="Substantive answer contained no valid source citations.",
         )
 
+    # Reject citation-only replies such as "[S1]" or "[S1] [S2]." with no claim text.
+    text_without_tags = re.sub(r"\[S\d+\]", "", raw_text)
+    if not re.search(r"[A-Za-z0-9]", text_without_tags):
+        return RAGAnswer(
+            query=clean_query,
+            answer="",
+            status=AnswerStatus.INVALID_OUTPUT,
+            abstained=False,
+            citations=(),
+            unknown_citations=(),
+            retrieved=tuple(results),
+            model=response.model,
+            retrieval_ms=retrieval_ms,
+            generation_ms=response.total_duration_ms,
+            prompt_tokens=response.prompt_eval_count,
+            output_tokens=response.eval_count,
+            validation_reason="Model output contained only citation tags without an answer.",
+        )
+
     return RAGAnswer(
         query=clean_query,
         answer=raw_text,
@@ -340,8 +360,13 @@ def format_rag_answer(result: RAGAnswer) -> str:
     if result.citations:
         lines.append("Citations (reference validity verified; factual grounding not yet automated):")
         for c in result.citations:
+            loc_str = (
+                f"— {c.source_location}"
+                if (c.file_format != "pdf" and c.source_location)
+                else f"p{c.page_number}"
+            )
             lines.append(
-                f"  [{c.label}] {c.document_name} p{c.page_number} "
+                f"  [{c.label}] {c.document_name} {loc_str} "
                 f"(score={c.score:.4f}, doc={c.document_id} v{c.document_version}, chunk={c.chunk_id})"
             )
     return "\n".join(lines)

@@ -62,6 +62,9 @@ class DocumentMetadata:
     chunk_overlap: int = DEFAULT_OVERLAP
     model_name: str | None = None
     model_revision: str | None = None
+    file_format: str = "pdf"
+    chunking_strategy: str = "fixed"
+    chunking_config_hash: str = ""
 
 
 @dataclass(frozen=True)
@@ -163,6 +166,8 @@ def _document_from_pages(
     chunk_overlap: int = DEFAULT_OVERLAP,
     model_name: str | None = None,
     model_revision: str | None = None,
+    chunking_strategy: str = "fixed",
+    chunking_config_hash: str = "",
 ) -> DocumentMetadata:
     """Build one DocumentMetadata record from a single file's extracted pages."""
     if not pages:
@@ -181,6 +186,9 @@ def _document_from_pages(
         chunk_overlap=chunk_overlap,
         model_name=model_name,
         model_revision=model_revision,
+        file_format=first.file_format,
+        chunking_strategy=chunking_strategy,
+        chunking_config_hash=chunking_config_hash,
     )
 
 
@@ -318,6 +326,8 @@ class PgVectorStore:
         model_revision: str | None,
         chunk_size: int = DEFAULT_SIZE,
         chunk_overlap: int = DEFAULT_OVERLAP,
+        chunking_strategy: str = "fixed",
+        chunking_config_hash: str = "",
     ) -> IngestResult | None:
         """Check whether an identical compatible document is already indexed for this tenant."""
         tenant = require_tenant_id(tenant_id)
@@ -346,13 +356,24 @@ class PgVectorStore:
               AND d.model_revision IS NOT DISTINCT FROM %s
               AND d.chunk_size = %s
               AND d.chunk_overlap = %s
+              AND d.chunking_strategy = %s
+              AND d.chunking_config_hash = %s
             ORDER BY d.document_version DESC
             LIMIT 1;
         """
         with self._conn.cursor() as cur:
             cur.execute(
                 sql,
-                (tenant, content_hash, model_name, model_revision, chunk_size, chunk_overlap),
+                (
+                    tenant,
+                    content_hash,
+                    model_name,
+                    model_revision,
+                    chunk_size,
+                    chunk_overlap,
+                    chunking_strategy,
+                    chunking_config_hash,
+                ),
             )
             row = cur.fetchone()
 
@@ -460,27 +481,30 @@ class PgVectorStore:
 
         doc_sql = """
             INSERT INTO documents (
-                tenant_id, document_id, document_version, document_name, content_hash,
-                total_pages, chunk_size, chunk_overlap, model_name, model_revision
+                tenant_id, document_id, document_version, document_name, file_format,
+                content_hash, total_pages, chunk_size, chunk_overlap,
+                chunking_strategy, chunking_config_hash, model_name, model_revision
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         page_sql = """
             INSERT INTO document_pages (
                 tenant_id, document_id, document_version, page_number,
-                raw_text, cleaned_text, text_source
+                raw_text, cleaned_text, text_source,
+                source_unit_type, source_location, section_title, extraction_method
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         # Plain INSERT (no silent ON CONFLICT overwrite): prevents same-tenant or
         # cross-tenant chunk_id collisions from clobbering another document's data.
         chunk_sql = """
             INSERT INTO chunks (
                 chunk_id, tenant_id, document_id, document_version, document_name,
-                page_number, text, model_name, model_revision, embedding_dimension,
+                page_number, file_format, source_unit_type, source_location, section_title,
+                text, model_name, model_revision, embedding_dimension,
                 normalized, token_count, truncated, embedding
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector);
         """
 
         try:
@@ -493,10 +517,13 @@ class PgVectorStore:
                             doc.document_id,
                             doc.document_version,
                             doc.document_name,
+                            doc.file_format,
                             doc.content_hash,
                             doc.total_pages,
                             doc.chunk_size,
                             doc.chunk_overlap,
+                            doc.chunking_strategy,
+                            doc.chunking_config_hash,
                             model_name,
                             model_revision,
                         ),
@@ -513,6 +540,10 @@ class PgVectorStore:
                                 raw_text,
                                 page.text,
                                 "extracted",
+                                page.source_unit_type,
+                                page.source_location,
+                                page.section_title,
+                                page.extraction_method,
                             ),
                         )
                     for chunk, vec in validated_chunks:
@@ -525,6 +556,10 @@ class PgVectorStore:
                                 chunk.document_version,
                                 chunk.document_name,
                                 chunk.page_number,
+                                chunk.file_format,
+                                chunk.source_unit_type,
+                                chunk.source_location,
+                                chunk.section_title,
                                 chunk.text,
                                 chunk.model_name,
                                 chunk.model_revision,
@@ -545,6 +580,8 @@ class PgVectorStore:
                         model_revision=model_revision,
                         chunk_size=doc.chunk_size,
                         chunk_overlap=doc.chunk_overlap,
+                        chunking_strategy=doc.chunking_strategy,
+                        chunking_config_hash=doc.chunking_config_hash,
                     )
                     if existing is not None:
                         return existing
@@ -608,6 +645,67 @@ class PgVectorStore:
         )
         return self.ingest_document(doc, pages, embedded)
 
+    def ingest_file(
+        self,
+        file_path: str | Path,
+        embedder: LocalEmbedder,
+        *,
+        tenant_id: str,
+        size: int = DEFAULT_SIZE,
+        overlap: int = DEFAULT_OVERLAP,
+        registry: Any | None = None,
+        chunker_config: Any | None = None,
+    ) -> IngestResult:
+        """Idempotently ingest any supported document format via DocumentLoaderRegistry."""
+        from app.ingestion.chunkers import ChunkerConfig, chunk_pages_with_strategy
+        from app.ingestion.document_loader import default_registry
+
+        tenant = require_tenant_id(tenant_id)
+        path = Path(file_path)
+        if not path.is_file():
+            raise FileNotFoundError(f"No such file: {path}")
+
+        cfg = (
+            chunker_config
+            if chunker_config is not None
+            else ChunkerConfig(strategy="fixed", chunk_size=size, chunk_overlap=overlap)
+        )
+        cfg_hash = "" if cfg.strategy == "fixed" and cfg.chunk_size == size and cfg.chunk_overlap == overlap else cfg.config_hash()
+
+        active_registry = registry if registry is not None else default_registry()
+        # Validate format/size/empty before computing hash or touching DB.
+        active_registry.get_loader(path)
+
+        content_hash = compute_file_hash(path)
+        revision = embedder.model_revision
+        existing = self.find_indexed_document(
+            tenant_id=tenant,
+            content_hash=content_hash,
+            model_name=embedder.model_name,
+            model_revision=revision,
+            chunk_size=cfg.chunk_size,
+            chunk_overlap=cfg.chunk_overlap,
+            chunking_strategy=cfg.strategy,
+            chunking_config_hash=cfg_hash,
+        )
+        if existing is not None:
+            return existing
+
+        loaded = active_registry.load(path, tenant_id=tenant)
+        pages = clean_pages(loaded.to_page_records())
+        chunks = chunk_pages_with_strategy(pages, cfg, embedder=embedder)
+        embedded = embedder.embed_chunks(chunks)
+        doc = _document_from_pages(
+            pages,
+            chunk_size=cfg.chunk_size,
+            chunk_overlap=cfg.chunk_overlap,
+            model_name=embedder.model_name,
+            model_revision=revision,
+            chunking_strategy=cfg.strategy,
+            chunking_config_hash=cfg_hash,
+        )
+        return self.ingest_document(doc, pages, embedded)
+
     def search_similar(
         self,
         query_vector: np.ndarray,
@@ -648,7 +746,11 @@ class PgVectorStore:
                 tenant_id,
                 page_number,
                 text,
-                1 - (embedding <=> %s::vector) AS similarity
+                1 - (embedding <=> %s::vector) AS similarity,
+                file_format,
+                source_unit_type,
+                source_location,
+                section_title
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
@@ -673,6 +775,10 @@ class PgVectorStore:
                 tenant_id=row[4],
                 page_number=int(row[5]),
                 text=row[6],
+                file_format=row[8] if len(row) > 8 else "pdf",
+                source_unit_type=row[9] if len(row) > 9 else "page",
+                source_location=row[10] if len(row) > 10 else None,
+                section_title=row[11] if len(row) > 11 else None,
             )
             for rank, row in enumerate(rows, start=1)
         ]
@@ -705,7 +811,11 @@ class PgVectorStore:
                 normalized,
                 token_count,
                 truncated,
-                embedding
+                embedding,
+                file_format,
+                source_unit_type,
+                source_location,
+                section_title
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
@@ -741,6 +851,10 @@ class PgVectorStore:
                 normalized=bool(row[10]),
                 token_count=int(row[11]) if row[11] is not None else None,
                 truncated=bool(row[12]),
+                file_format=row[14] if len(row) > 14 else "pdf",
+                source_unit_type=row[15] if len(row) > 15 else "page",
+                source_location=row[16] if len(row) > 16 else None,
+                section_title=row[17] if len(row) > 17 else None,
             )
             for row in rows
         ]

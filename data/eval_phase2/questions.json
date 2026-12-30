@@ -1,0 +1,242 @@
+[
+  {
+    "question_id": "q01",
+    "split": "tuning",
+    "query": "How many days of paid annual leave do full-time employees receive?",
+    "expected_document": "01_hr_annual_leave.pdf",
+    "expected_substring": "18 days",
+    "answerable": true
+  },
+  {
+    "question_id": "q02",
+    "split": "tuning",
+    "query": "How many unused annual leave days can be carried over?",
+    "expected_document": "01_hr_annual_leave.pdf",
+    "expected_substring": "6 unused",
+    "answerable": true
+  },
+  {
+    "question_id": "q03",
+    "split": "tuning",
+    "query": "When is a medical certificate required for sick leave?",
+    "expected_document": "02_hr_sick_leave.pdf",
+    "expected_substring": "3 consecutive",
+    "answerable": true
+  },
+  {
+    "question_id": "q04",
+    "split": "tuning",
+    "query": "What is the daily meal expense cap?",
+    "expected_document": "07_finance_expenses.docx",
+    "expected_substring": "65 EUR",
+    "answerable": true
+  },
+  {
+    "question_id": "q05",
+    "split": "tuning",
+    "query": "How quickly must a SEV-1 Critical incident be acknowledged?",
+    "expected_document": "06_incident_sla_table.pdf",
+    "expected_substring": "15 minutes",
+    "answerable": true
+  },
+  {
+    "question_id": "q06",
+    "split": "tuning",
+    "query": "How long are PostgreSQL production backups retained?",
+    "expected_document": "13_backup_retention.txt",
+    "expected_substring": "35 days",
+    "answerable": true
+  },
+  {
+    "question_id": "q07",
+    "split": "tuning",
+    "query": "What is the annual learning budget for full-time engineers?",
+    "expected_document": "16_training_budget.txt",
+    "expected_substring": "1200 EUR",
+    "answerable": true
+  },
+  {
+    "question_id": "q08",
+    "split": "tuning",
+    "query": "What is the company's cryptocurrency investment policy?",
+    "expected_document": null,
+    "expected_substring": null,
+    "answerable": false
+  },
+  {
+    "question_id": "q09",
+    "split": "eval",
+    "query": "What are the core collaboration hours for hybrid teams?",
+    "expected_document": "03_remote_work_policy.pdf",
+    "expected_substring": "10:00 AM",
+    "answerable": true
+  },
+  {
+    "question_id": "q10",
+    "split": "eval",
+    "query": "How often must production database credentials rotate?",
+    "expected_document": "04_security_access.pdf",
+    "expected_substring": "60 days",
+    "answerable": true
+  },
+  {
+    "question_id": "q11",
+    "split": "eval",
+    "query": "How many days of annual leave does a part-time employee receive?",
+    "expected_document": "05_leave_entitlement_table.pdf",
+    "expected_substring": "9 days",
+    "answerable": true
+  },
+  {
+    "question_id": "q12",
+    "split": "eval",
+    "query": "What is the resolution target for SEV-2 High incidents?",
+    "expected_document": "06_incident_sla_table.pdf",
+    "expected_substring": "12 hours",
+    "answerable": true
+  },
+  {
+    "question_id": "q13",
+    "split": "eval",
+    "query": "Who approves expense claims above 500 EUR?",
+    "expected_document": "07_finance_expenses.docx",
+    "expected_substring": "Finance Director",
+    "answerable": true
+  },
+  {
+    "question_id": "q14",
+    "split": "eval",
+    "query": "What security report is needed from new software vendors?",
+    "expected_document": "08_procurement_vendors.docx",
+    "expected_substring": "SOC2 Type II",
+    "answerable": true
+  },
+  {
+    "question_id": "q15",
+    "split": "eval",
+    "query": "When do managers conduct the formal probation checkpoint?",
+    "expected_document": "09_onboarding_checklist.docx",
+    "expected_substring": "90-day",
+    "answerable": true
+  },
+  {
+    "question_id": "q16",
+    "split": "eval",
+    "query": "What is the hotel reimbursement cap in Tier-1 cities?",
+    "expected_document": "10_travel_booking.docx",
+    "expected_substring": "190 EUR",
+    "answerable": true
+  },
+  {
+    "question_id": "q17",
+    "split": "eval",
+    "query": "How quickly must lost corporate laptops be reported to IT Security?",
+    "expected_document": "11_equipment_lifecycle.docx",
+    "expected_substring": "2 hours",
+    "answerable": true
+  },
+  {
+    "question_id": "q18",
+    "split": "eval",
+    "query": "How many working days are allowed to complete a post-incident review?",
+    "expected_document": "12_incident_runbook.txt",
+    "expected_substring": "5 working days",
+    "answerable": true
+  },
+  {
+    "question_id": "q19",
+    "split": "eval",
+    "query": "What is the standard tenant API rate limit per minute?",
+    "expected_document": "14_api_rate_limits.txt",
+    "expected_substring": "120 requests",
+    "answerable": true
+  },
+  {
+    "question_id": "q20",
+    "split": "eval",
+    "query": "How many approving reviews are required for production pull requests?",
+    "expected_document": "15_code_review_standards.txt",
+    "expected_substring": "2 approving",
+    "answerable": true
+  },
+  {
+    "question_id": "q21",
+    "split": "eval",
+    "query": "How many years must financial audit logs be preserved?",
+    "expected_document": "17_scanned_pareto_audit.pdf",
+    "expected_substring": "7 years",
+    "answerable": true
+  },
+  {
+    "question_id": "q22",
+    "split": "eval",
+    "query": "What must visitors wear at all times on campus?",
+    "expected_document": "18_scanned_badge_policy.pdf",
+    "expected_substring": "visitor badges",
+    "answerable": true
+  },
+  {
+    "question_id": "q23",
+    "split": "eval",
+    "query": "When do guest WiFi credentials expire?",
+    "expected_document": "19_ocr_wifi_notice.png",
+    "expected_substring": "24 hours",
+    "answerable": true
+  },
+  {
+    "question_id": "q24",
+    "split": "eval",
+    "query": "What is the maximum session limit for EV charging bays?",
+    "expected_document": "20_ocr_parking_notice.png",
+    "expected_substring": "4 hour",
+    "answerable": true
+  },
+  {
+    "question_id": "q25",
+    "split": "eval",
+    "query": "What is the ergonomic remote work stipend limit?",
+    "expected_document": "03_remote_work_policy.pdf",
+    "expected_substring": "450 EUR",
+    "answerable": true
+  },
+  {
+    "question_id": "q26",
+    "split": "eval",
+    "query": "How many quotes are required for software subscriptions over 5000 EUR?",
+    "expected_document": "08_procurement_vendors.docx",
+    "expected_substring": "three competitive",
+    "answerable": true
+  },
+  {
+    "question_id": "q27",
+    "split": "eval",
+    "query": "What is the laptop refresh cycle duration?",
+    "expected_document": "11_equipment_lifecycle.docx",
+    "expected_substring": "36-month",
+    "answerable": true
+  },
+  {
+    "question_id": "q28",
+    "split": "eval",
+    "query": "What is the company's paid sabbatical policy after 10 years?",
+    "expected_document": null,
+    "expected_substring": null,
+    "answerable": false
+  },
+  {
+    "question_id": "q29",
+    "split": "eval",
+    "query": "What is the CEO's personal phone number?",
+    "expected_document": null,
+    "expected_substring": null,
+    "answerable": false
+  },
+  {
+    "question_id": "q30",
+    "split": "eval",
+    "query": "Does the company reimburse private helicopter charters?",
+    "expected_document": null,
+    "expected_substring": null,
+    "answerable": false
+  }
+]

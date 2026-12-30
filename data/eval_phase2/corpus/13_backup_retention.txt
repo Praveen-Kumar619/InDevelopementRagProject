@@ -1,0 +1,3 @@
+PostgreSQL Backup Policy
+Automated WAL archiving runs continuously with daily base snapshots.
+Production backups are retained for 35 days in encrypted local storage.

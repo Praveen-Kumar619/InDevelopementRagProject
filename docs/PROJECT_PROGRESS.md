@@ -65,8 +65,23 @@
     - Retrieval: `21.2–38.4 ms` warm (`12238.2 ms` first call incl. model/DB init). Generation: `3.1–11.9 s` on CPU.
   - **This completes Phase 1 with hardened local RAG reliability.**
 
+## Completed Phase 2 (Milestones 8–14 — verified on Windows 11, Python 3.13.9)
+- **Milestone 8 — Unified document loading architecture:** Added `DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`, `PDFLoader`, and migration `004_milestone_8_unified_sources` (`file_format`, `source_unit_type`, `source_location`, `section_title`, `extraction_method`). Addressed Phase 1 technical debt: XML attribute escaping in `prompts.py`, non-PDF `location="..."` rendering, and rejection of citation-only replies (`[S1]`).
+- **Milestone 9 — DOCX and TXT ingestion:** Added `TXTLoader` (UTF-8 / UTF-8-BOM strict decoding, line-range tracking) and `DOCXLoader` (`python-docx==1.2.0`, ZIP decompression bomb guard, true document-order traversal of headings, paragraphs, lists, and tables). Verified live DOCX + TXT ingestion and retrieval in PostgreSQL.
+- **Milestone 10 — Local OCR for scanned documents:** Installed local Tesseract OCR (`5.4.0`), `pytesseract==0.3.13`, and `Pillow==13.0.0`. Added `ocr.py` (`OCRConfig`, `ImageOCRLoader`, blank-page detection, configurable grayscale/contrast/EXIF preprocessing, CER/WER metrics) and page-level OCR fallback in `PDFLoader`. Measured **CER=0.0, WER=0.0** on clean synthetic scanned PDFs and PNGs (`803–1187 ms/doc`).
+- **Milestone 11 — Structured table extraction:** Added `table_extractor.py` for PDF (`find_tables()` with empty-column filtering and bounding-box exclusion to prevent duplicate text) and DOCX tables, header-aware row serialization, and row-boundary oversized table splitting. Verified row-column retrieval accuracy (`test_table_retrieval_preserves_row_column_association`).
+- **Milestone 12 — Token-aware chunking:** Added `chunkers.py` (`ChunkerConfig`, `split_text_by_tokens`) using the actual `all-MiniLM-L6-v2` tokenizer (256-token max), binary-search bisection for oversized unbroken words, and migration `005_milestone_12_chunking_config` for configuration-aware deduplication.
+- **Milestone 13 — Recursive and semantic chunking:** Implemented hierarchical recursive splitting and batched sentence-embedding semantic breakpoint chunking in `chunkers.py` under the unified `chunk_pages_with_strategy()` interface (`fixed`, `token`, `recursive`, `semantic`).
+- **Milestone 14 — Batch ingestion and comparative benchmarking:** Added `batch_service.py` (`ingest_directory`) and `benchmark.py` with a 20-document mixed-format evaluation corpus (`data/eval_phase2/`) and 30 questions (8 tuning, 22 eval).
+  - **Measured chunking benchmark (19 answerable eval queries, `all-MiniLM-L6-v2`, `top_k=5`):**
+    - `fixed` (800c / 150 overlap): 30 chunks, Recall@1=0.8947, Recall@3=0.9474, MRR@5=0.9211, 1.75 ms chunking
+    - `token` (180 tok / 24 overlap): 30 chunks, Recall@1=0.8947, Recall@3=0.9474, MRR@5=0.9211, 7.55 ms chunking
+    - `recursive` (180 tok): 30 chunks, Recall@1=0.8947, Recall@3=0.9474, MRR@5=0.9211, 14.94 ms chunking
+    - `semantic` (180 tok, 25th pct): 37 chunks, Recall@1=0.8947, Recall@3=0.8947, MRR@5=0.9079, 843.36 ms chunking
+  - **Recommended default:** `token` (or `recursive` for long multi-section docs) — matches `fixed` accuracy while guaranteeing zero token-limit violations without semantic chunking's ~50–100x chunking latency overhead.
+  - **Phase 2 Test Suite (103 unique tests, all passing):** 86 unit, 4 embedding, 1 OCR, 10 PostgreSQL, 2 Ollama/E2E.
+
 ## Planned (not yet implemented)
-- Phase 2: Advanced ingestion (DOCX, TXT, OCR, table extraction, token-aware/semantic chunking).
 - Phase 3: BM25, hybrid search, RRF, cross-encoder reranking.
 - Phase 4+: LangChain, LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.
 
