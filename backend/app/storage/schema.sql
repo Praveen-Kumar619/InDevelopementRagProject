@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS documents (
         CHECK (chunk_overlap >= 0 AND chunk_overlap < chunk_size),
     chunking_strategy TEXT NOT NULL DEFAULT 'fixed',
     chunking_config_hash TEXT NOT NULL DEFAULT '',
+    extraction_config_hash TEXT NOT NULL DEFAULT '',
+    retrieval_profile TEXT NOT NULL DEFAULT 'default' CHECK (length(btrim(retrieval_profile)) > 0),
+    extraction_status TEXT NOT NULL DEFAULT 'complete',
+    extraction_warnings TEXT,
     model_name TEXT,
     model_revision TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -41,8 +45,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_content_config
         chunk_size,
         chunk_overlap,
         chunking_strategy,
-        chunking_config_hash
-    );
+        chunking_config_hash,
+        extraction_config_hash,
+        retrieval_profile
+    )
+    WHERE extraction_status = 'complete';
 
 CREATE INDEX IF NOT EXISTS idx_documents_tenant_hash
     ON documents (tenant_id, content_hash);
@@ -52,6 +59,7 @@ CREATE TABLE IF NOT EXISTS document_pages (
     document_id UUID NOT NULL,
     document_version INTEGER NOT NULL CHECK (document_version >= 1),
     page_number INTEGER NOT NULL CHECK (page_number >= 1),
+    physical_page_number INTEGER,
     raw_text TEXT NOT NULL,
     cleaned_text TEXT NOT NULL,
     text_source TEXT NOT NULL DEFAULT 'extracted'
@@ -74,6 +82,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     document_version INTEGER NOT NULL CHECK (document_version >= 1),
     document_name TEXT NOT NULL,
     page_number INTEGER NOT NULL CHECK (page_number >= 1),
+    physical_page_number INTEGER,
+    retrieval_profile TEXT NOT NULL DEFAULT 'default' CHECK (length(btrim(retrieval_profile)) > 0),
     file_format TEXT NOT NULL DEFAULT 'pdf',
     source_unit_type TEXT NOT NULL DEFAULT 'page',
     source_location TEXT,
@@ -96,6 +106,9 @@ CREATE TABLE IF NOT EXISTS chunks (
 -- ANN indexes (HNSW / IVFFlat) will be evaluated with recall benchmarks in Phase 8.
 CREATE INDEX IF NOT EXISTS idx_chunks_tenant_model
     ON chunks (tenant_id, model_name);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_tenant_profile_model
+    ON chunks (tenant_id, retrieval_profile, model_name, model_revision);
 
 CREATE INDEX IF NOT EXISTS idx_chunks_document
     ON chunks (tenant_id, document_id, document_version);

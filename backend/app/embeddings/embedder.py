@@ -57,6 +57,7 @@ class EmbeddedChunk:
     source_location: str | None = None
     section_title: str | None = None
     chunking_strategy: str = "fixed"
+    physical_page_number: int | None = None
 
 
 def validate_embedding_vector(
@@ -461,6 +462,7 @@ class LocalEmbedder:
                 source_location=chunk.source_location,
                 section_title=chunk.section_title,
                 chunking_strategy=chunk.chunking_strategy,
+                physical_page_number=chunk.physical_page_number,
             )
             for chunk, vector, token_count in zip(chunks, matrix, token_counts)
         ]

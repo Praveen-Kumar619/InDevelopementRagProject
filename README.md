@@ -55,6 +55,7 @@ From the project root:
 5. Ingest, list, query, and compare (note: `--tenant-id` is required):
 
        python -m app.storage.pgvector_store --tenant-id demo-tenant --ingest ../data/sample_documents --offline
+       python -m app.storage.pgvector_store --tenant-id demo-tenant --ingest ../data/eval_phase2_v2/corpus --chunking-strategy token --max-tokens 180 --token-overlap 24 --retrieval-profile phase21-token --offline
        python -m app.storage.pgvector_store --tenant-id demo-tenant --list
        python -m app.storage.pgvector_store --tenant-id demo-tenant --query "How many vacation days do employees receive?" --top-k 2 --offline
        python -m app.storage.pgvector_store --tenant-id demo-tenant --compare ../data/sample_documents --offline --top-k 3
@@ -75,15 +76,15 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
 
 ## Run Tests (deduplicated marker groups)
     cd backend
-    python -m pytest -v -m "not integration and not postgres and not ollama and not ocr"   # 86 unit tests
+    python -m pytest -v -m "not integration and not postgres and not ollama and not ocr"   # 93 unit tests
     $env:HF_HUB_OFFLINE = "1"
-    python -m pytest -v -m "integration and not postgres and not ocr"                          # 4 offline embedding tests
-    python -m pytest -v -m "ocr and not postgres"                                             # 1 live OCR evaluation test
-    python -m pytest -v -m "postgres and not ollama"                                          # 10 isolated PostgreSQL tests
+    python -m pytest -v -m "integration and not postgres and not ocr and not ollama"       # 4 offline embedding tests
+    python -m pytest -v -m "ocr and not postgres and not ollama"                           # 1 live OCR evaluation test
+    python -m pytest -v -m "postgres and not ollama"                                       # 11 isolated PostgreSQL tests
     $env:OLLAMA_CPU = "1"
-    python -m pytest -v -m ollama                                                             # 2 live Ollama tests (incl. pgvector->Ollama E2E)
+    python -m pytest -v -m ollama                                                          # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **103** — all passing.)*
+*(Total unique tests: **111** — all passing.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

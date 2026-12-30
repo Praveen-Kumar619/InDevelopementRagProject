@@ -1,0 +1,3 @@
+Pull Request Standards
+Every production pull request requires at least 2 approving reviews and passing CI unit tests.
+Database migrations must be backward-compatible and tested against representative schemas.

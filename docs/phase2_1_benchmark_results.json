@@ -1,0 +1,169 @@
+{
+  "corpus_version": "phase2_1_v2",
+  "corpus_hashes": {
+    "01_hr_annual_leave.pdf": "bc1775454fb1825b07033d58d4586f830e82d0e70b73b842da9d44f57a623fa2",
+    "02_hr_sick_leave.pdf": "4acb938fbae7f2e0bd386d79b39a4f07c86af00bfd1aeeb064e1fd3a6871d709",
+    "03_remote_work_policy.pdf": "2645aabbaeaaf8aac6ed030fa645aba89767000898cbb36b22fbba5be08dfd98",
+    "04_security_access.pdf": "7e35676c1413418ec3dd66f65a6931c21c1618404516001401e404f6b739aef4",
+    "05_leave_entitlement_table.pdf": "a97300e6f722d2188d43cec8acf50312c65999da4a91d8d2b94c9016cf24c2da",
+    "06_incident_sla_table.pdf": "95c3835821cff4ef9d354e07d3dbde438f538c426bd44eed6a6215811d1dc28c",
+    "07_finance_expenses.docx": "07574badd28811513ff4511b37a8339fd5a033aabf901ef07d3e20b534b456b4",
+    "08_procurement_vendors.docx": "ff1b9a391e88cf2708039e274ec30005daf7e9e4fd5c48a125831ffe352c03c8",
+    "09_onboarding_checklist.docx": "914cd27bc38b3a5a797ced2c27a69ba92e902721e63cbab2f97e8159b04b11a6",
+    "10_travel_booking.docx": "cd7bb5f1cb22b47aa00b7461df0fd27478192a33a6091338df79818e190a7941",
+    "11_equipment_lifecycle.docx": "73edf144ebb0c5376cf9c43bc0a0c5787eb9c1d07ab3214d736d1d16b8edf167",
+    "12_incident_runbook.txt": "c4468d49981e2cb24daaec264b5c5b237fa7f6c1130b1eb698c3631a3e959b3c",
+    "13_backup_retention.txt": "51679435d1dd738dbca720ea586a2ffc68e14e942a936a27f841c860a347a5c2",
+    "14_api_rate_limits.txt": "24bddb64dcaf710fbbcd43f0bcb66162c5e167dbb5848b608b7a3e521fc61cdf",
+    "15_code_review_standards.txt": "2330867800d83d0b7e155a59e38b7ec3738b745f4fd07670f7a9791e226cb923",
+    "16_training_budget.txt": "34488e95394700bbe39a5e1f1cc0367eefed9ca88c5853529e3946309a9c5212",
+    "17_scanned_pareto_audit.pdf": "8864c1158edf628e0b44b97962752cf3caa17d12447a9909df06dbba430fd40d",
+    "18_scanned_badge_policy.pdf": "2c8bc5abf84dde060c5b6a2970877da3e786c1e37c242b9abb1c4b7cf465ed93",
+    "19_ocr_wifi_notice.png": "1cebddf88b39a1db0acbcbd255be34cd8d781ecd679f49b0994eb1871a57f941",
+    "20_ocr_parking_notice.png": "ae2767e59378e30ea6ef6fa71464b0216d97696fe867136f60c3314e92be1edb"
+  },
+  "dataset_validation": {
+    "verified_answerable_questions": 26,
+    "status": "passed"
+  },
+  "hardware": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "python": "3.13.9",
+    "processor": "AMD64 Family 25 Model 124 Stepping 0, AuthenticAMD"
+  },
+  "model": {
+    "name": "sentence-transformers/all-MiniLM-L6-v2",
+    "revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "dimension": 384,
+    "max_seq_length": 256,
+    "cold_init_ms": 18354.59
+  },
+  "dataset": {
+    "total_documents": 20,
+    "total_questions": 30,
+    "tuning_questions": 8,
+    "eval_answerable_questions": 19,
+    "eval_unsupported_questions": 3,
+    "extraction_ms": 6130.56
+  },
+  "ocr_evaluation": [
+    {
+      "document": "17_scanned_pareto_audit.pdf",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 872.54
+    },
+    {
+      "document": "18_scanned_badge_policy.pdf",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 906.31
+    },
+    {
+      "document": "19_ocr_wifi_notice.png",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 630.23
+    },
+    {
+      "document": "20_ocr_parking_notice.png",
+      "cer_raw": 0.0,
+      "cer_normalized": 0.0,
+      "wer_raw": 0.0,
+      "wer_normalized": 0.0,
+      "extraction_ms": 618.14
+    }
+  ],
+  "chunking_comparison": [
+    {
+      "strategy": "fixed",
+      "total_chunks": 30,
+      "avg_tokens": 37.37,
+      "max_tokens": 154,
+      "token_limit_violations": 0,
+      "chunking_ms": 1.13,
+      "embedding_ms": 750.7,
+      "total_ingestion_ms": 6882.4,
+      "doc_hit_at_1": 0.9474,
+      "doc_hit_at_3": 1.0,
+      "doc_hit_at_5": 1.0,
+      "doc_mrr_at_5": 0.9737,
+      "evidence_hit_at_1": 0.9474,
+      "evidence_hit_at_3": 1.0,
+      "evidence_hit_at_5": 1.0,
+      "evidence_mrr_at_5": 0.9649,
+      "mean_search_only_ms": 0.2327,
+      "mean_query_embed_ms": 16.0282,
+      "approx_numpy_vector_memory_kb": 52.5
+    },
+    {
+      "strategy": "token",
+      "total_chunks": 30,
+      "avg_tokens": 37.37,
+      "max_tokens": 154,
+      "token_limit_violations": 0,
+      "chunking_ms": 8.48,
+      "embedding_ms": 759.45,
+      "total_ingestion_ms": 6898.49,
+      "doc_hit_at_1": 0.9474,
+      "doc_hit_at_3": 1.0,
+      "doc_hit_at_5": 1.0,
+      "doc_mrr_at_5": 0.9737,
+      "evidence_hit_at_1": 0.9474,
+      "evidence_hit_at_3": 1.0,
+      "evidence_hit_at_5": 1.0,
+      "evidence_mrr_at_5": 0.9649,
+      "mean_search_only_ms": 0.2733,
+      "mean_query_embed_ms": 16.0282,
+      "approx_numpy_vector_memory_kb": 52.5
+    },
+    {
+      "strategy": "recursive",
+      "total_chunks": 30,
+      "avg_tokens": 37.37,
+      "max_tokens": 154,
+      "token_limit_violations": 0,
+      "chunking_ms": 19.28,
+      "embedding_ms": 753.27,
+      "total_ingestion_ms": 6903.11,
+      "doc_hit_at_1": 0.9474,
+      "doc_hit_at_3": 1.0,
+      "doc_hit_at_5": 1.0,
+      "doc_mrr_at_5": 0.9737,
+      "evidence_hit_at_1": 0.9474,
+      "evidence_hit_at_3": 1.0,
+      "evidence_hit_at_5": 1.0,
+      "evidence_mrr_at_5": 0.9649,
+      "mean_search_only_ms": 0.1902,
+      "mean_query_embed_ms": 16.0282,
+      "approx_numpy_vector_memory_kb": 52.5
+    },
+    {
+      "strategy": "semantic",
+      "total_chunks": 38,
+      "avg_tokens": 29.92,
+      "max_tokens": 129,
+      "token_limit_violations": 0,
+      "chunking_ms": 633.18,
+      "embedding_ms": 776.64,
+      "total_ingestion_ms": 7540.39,
+      "doc_hit_at_1": 0.9474,
+      "doc_hit_at_3": 1.0,
+      "doc_hit_at_5": 1.0,
+      "doc_mrr_at_5": 0.9737,
+      "evidence_hit_at_1": 0.8947,
+      "evidence_hit_at_3": 0.9474,
+      "evidence_hit_at_5": 1.0,
+      "evidence_mrr_at_5": 0.9228,
+      "mean_search_only_ms": 0.1819,
+      "mean_query_embed_ms": 16.0282,
+      "approx_numpy_vector_memory_kb": 66.5
+    }
+  ]
+}

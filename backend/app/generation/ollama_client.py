@@ -62,7 +62,13 @@ def validate_ollama_base_url(base_url: str, *, allow_remote: bool = False) -> st
     if any(ch.isspace() for ch in raw):
         raise OllamaError("Invalid Ollama base URL: whitespace is not allowed.")
 
-    parsed = urllib.parse.urlparse(raw)
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        port = parsed.port
+    except ValueError as error:
+        raise OllamaError(f"Invalid Ollama base URL: {error}") from error
+    if port is not None and not (1 <= port <= 65535):
+        raise OllamaError(f"Invalid Ollama URL port {port}.")
     if parsed.scheme not in _ALLOWED_SCHEMES:
         raise OllamaError(
             f"Unsupported Ollama URL scheme '{parsed.scheme or '(none)'}'. Use http or https."
@@ -141,6 +147,8 @@ class OllamaClient:
                 payload = json.loads(resp.read().decode("utf-8"))
         except OllamaError:
             raise
+        except UnicodeDecodeError as error:
+            raise OllamaError(f"Ollama returned invalid UTF-8 from /api/tags: {error}") from error
         except urllib.error.HTTPError as error:
             raise OllamaError(
                 f"Ollama HTTP {error.code} while listing models at {self.base_url}."
@@ -241,13 +249,15 @@ class OllamaClient:
 
         try:
             payload = json.loads(raw_bytes.decode("utf-8"))
+        except UnicodeDecodeError as error:
+            raise OllamaError(f"Ollama returned invalid UTF-8 in response: {error}") from error
         except json.JSONDecodeError as error:
             raise OllamaError(f"Ollama returned invalid JSON: {error}") from error
 
         if not isinstance(payload, dict):
             raise OllamaError("Ollama returned a non-object JSON payload.")
         if payload.get("error"):
-            raise OllamaError(f"Ollama returned an error for model '{self.model}': {payload['error']}")
+            raise OllamaError(f"Ollama returned an error for model '{self.model}'.")
 
         message = payload.get("message")
         content = message.get("content") if isinstance(message, dict) else None
@@ -257,6 +267,8 @@ class OllamaClient:
         prompt_count = payload.get("prompt_eval_count")
         eval_count = payload.get("eval_count")
         done = payload.get("done", True)
+        if not isinstance(done, bool):
+            raise OllamaError("Ollama returned malformed 'done' completion metadata.")
         done_reason = payload.get("done_reason")
         return OllamaResponse(
             text=content.strip(),
@@ -264,6 +276,6 @@ class OllamaClient:
             total_duration_ms=elapsed_ms,
             prompt_eval_count=int(prompt_count) if isinstance(prompt_count, int) else None,
             eval_count=int(eval_count) if isinstance(eval_count, int) else None,
-            done=bool(done) if isinstance(done, bool) else True,
+            done=done,
             done_reason=str(done_reason) if isinstance(done_reason, str) else None,
         )

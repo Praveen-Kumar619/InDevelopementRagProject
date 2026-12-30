@@ -357,6 +357,14 @@ def chunk_pages_with_strategy(
     if cfg.strategy == "semantic" and embedder is None:
         raise ValueError("Semantic chunking requires an `embedder` instance.")
 
+    if cfg.strategy in ("token", "recursive", "semantic") and embedder is not None:
+        model_limit = getattr(embedder, "max_seq_length", None)
+        if isinstance(model_limit, int) and model_limit > 0 and cfg.max_tokens > model_limit:
+            raise ValueError(
+                f"ChunkerConfig.max_tokens ({cfg.max_tokens}) exceeds embedder "
+                f"max_seq_length ({model_limit}) for '{embedder.model_name}'."
+            )
+
     chunks: list[Chunk] = []
     for page in pages:
         if not page.document_id or not page.document_id.strip():
@@ -405,6 +413,7 @@ def chunk_pages_with_strategy(
                     section_title=page.section_title,
                     chunking_strategy=cfg.strategy,
                     token_count=tok_count,
+                    physical_page_number=page.physical_page_number,
                 )
             )
     return chunks

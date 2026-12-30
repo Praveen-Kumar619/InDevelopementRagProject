@@ -65,6 +65,10 @@ class DocumentMetadata:
     file_format: str = "pdf"
     chunking_strategy: str = "fixed"
     chunking_config_hash: str = ""
+    extraction_config_hash: str = ""
+    retrieval_profile: str = "default"
+    extraction_status: str = "complete"
+    extraction_warnings: str | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +172,10 @@ def _document_from_pages(
     model_revision: str | None = None,
     chunking_strategy: str = "fixed",
     chunking_config_hash: str = "",
+    extraction_config_hash: str = "",
+    retrieval_profile: str = "default",
+    extraction_status: str = "complete",
+    extraction_warnings: str | None = None,
 ) -> DocumentMetadata:
     """Build one DocumentMetadata record from a single file's extracted pages."""
     if not pages:
@@ -189,6 +197,10 @@ def _document_from_pages(
         file_format=first.file_format,
         chunking_strategy=chunking_strategy,
         chunking_config_hash=chunking_config_hash,
+        extraction_config_hash=extraction_config_hash,
+        retrieval_profile=retrieval_profile,
+        extraction_status=extraction_status,
+        extraction_warnings=extraction_warnings,
     )
 
 
@@ -328,6 +340,8 @@ class PgVectorStore:
         chunk_overlap: int = DEFAULT_OVERLAP,
         chunking_strategy: str = "fixed",
         chunking_config_hash: str = "",
+        extraction_config_hash: str = "",
+        retrieval_profile: str = "default",
     ) -> IngestResult | None:
         """Check whether an identical compatible document is already indexed for this tenant."""
         tenant = require_tenant_id(tenant_id)
@@ -358,6 +372,9 @@ class PgVectorStore:
               AND d.chunk_overlap = %s
               AND d.chunking_strategy = %s
               AND d.chunking_config_hash = %s
+              AND d.extraction_config_hash = %s
+              AND d.retrieval_profile = %s
+              AND d.extraction_status = 'complete'
             ORDER BY d.document_version DESC
             LIMIT 1;
         """
@@ -373,6 +390,8 @@ class PgVectorStore:
                     chunk_overlap,
                     chunking_strategy,
                     chunking_config_hash,
+                    extraction_config_hash,
+                    retrieval_profile,
                 ),
             )
             row = cur.fetchone()
@@ -483,28 +502,31 @@ class PgVectorStore:
             INSERT INTO documents (
                 tenant_id, document_id, document_version, document_name, file_format,
                 content_hash, total_pages, chunk_size, chunk_overlap,
-                chunking_strategy, chunking_config_hash, model_name, model_revision
+                chunking_strategy, chunking_config_hash, extraction_config_hash,
+                retrieval_profile, extraction_status, extraction_warnings,
+                model_name, model_revision
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         page_sql = """
             INSERT INTO document_pages (
-                tenant_id, document_id, document_version, page_number,
+                tenant_id, document_id, document_version, page_number, physical_page_number,
                 raw_text, cleaned_text, text_source,
                 source_unit_type, source_location, section_title, extraction_method
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s);
         """
         # Plain INSERT (no silent ON CONFLICT overwrite): prevents same-tenant or
         # cross-tenant chunk_id collisions from clobbering another document's data.
         chunk_sql = """
             INSERT INTO chunks (
                 chunk_id, tenant_id, document_id, document_version, document_name,
-                page_number, file_format, source_unit_type, source_location, section_title,
+                page_number, physical_page_number, retrieval_profile,
+                file_format, source_unit_type, source_location, section_title,
                 text, model_name, model_revision, embedding_dimension,
                 normalized, token_count, truncated, embedding
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector);
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::vector);
         """
 
         try:
@@ -524,6 +546,10 @@ class PgVectorStore:
                             doc.chunk_overlap,
                             doc.chunking_strategy,
                             doc.chunking_config_hash,
+                            doc.extraction_config_hash,
+                            doc.retrieval_profile,
+                            doc.extraction_status,
+                            doc.extraction_warnings,
                             model_name,
                             model_revision,
                         ),
@@ -537,6 +563,7 @@ class PgVectorStore:
                                 doc.document_id,
                                 doc.document_version,
                                 page.page_number,
+                                page.physical_page_number,
                                 raw_text,
                                 page.text,
                                 "extracted",
@@ -556,6 +583,8 @@ class PgVectorStore:
                                 chunk.document_version,
                                 chunk.document_name,
                                 chunk.page_number,
+                                chunk.physical_page_number,
+                                doc.retrieval_profile,
                                 chunk.file_format,
                                 chunk.source_unit_type,
                                 chunk.source_location,
@@ -582,6 +611,8 @@ class PgVectorStore:
                         chunk_overlap=doc.chunk_overlap,
                         chunking_strategy=doc.chunking_strategy,
                         chunking_config_hash=doc.chunking_config_hash,
+                        extraction_config_hash=doc.extraction_config_hash,
+                        retrieval_profile=doc.retrieval_profile,
                     )
                     if existing is not None:
                         return existing
@@ -655,12 +686,17 @@ class PgVectorStore:
         overlap: int = DEFAULT_OVERLAP,
         registry: Any | None = None,
         chunker_config: Any | None = None,
+        retrieval_profile: str = "default",
     ) -> IngestResult:
         """Idempotently ingest any supported document format via DocumentLoaderRegistry."""
         from app.ingestion.chunkers import ChunkerConfig, chunk_pages_with_strategy
-        from app.ingestion.document_loader import default_registry
+        from app.ingestion.document_loader import (
+            compute_extraction_fingerprint,
+            default_registry,
+        )
 
         tenant = require_tenant_id(tenant_id)
+        profile = retrieval_profile.strip() if retrieval_profile and retrieval_profile.strip() else "default"
         path = Path(file_path)
         if not path.is_file():
             raise FileNotFoundError(f"No such file: {path}")
@@ -673,8 +709,8 @@ class PgVectorStore:
         cfg_hash = "" if cfg.strategy == "fixed" and cfg.chunk_size == size and cfg.chunk_overlap == overlap else cfg.config_hash()
 
         active_registry = registry if registry is not None else default_registry()
-        # Validate format/size/empty before computing hash or touching DB.
-        active_registry.get_loader(path)
+        loader = active_registry.get_loader(path)
+        ext_hash = compute_extraction_fingerprint(loader)
 
         content_hash = compute_file_hash(path)
         revision = embedder.model_revision
@@ -687,6 +723,8 @@ class PgVectorStore:
             chunk_overlap=cfg.chunk_overlap,
             chunking_strategy=cfg.strategy,
             chunking_config_hash=cfg_hash,
+            extraction_config_hash=ext_hash,
+            retrieval_profile=profile,
         )
         if existing is not None:
             return existing
@@ -703,6 +741,10 @@ class PgVectorStore:
             model_revision=revision,
             chunking_strategy=cfg.strategy,
             chunking_config_hash=cfg_hash,
+            extraction_config_hash=ext_hash,
+            retrieval_profile=profile,
+            extraction_status=loaded.extraction_status,
+            extraction_warnings="; ".join(loaded.warnings) if loaded.warnings else None,
         )
         return self.ingest_document(doc, pages, embedded)
 
@@ -714,12 +756,9 @@ class PgVectorStore:
         model_name: str,
         model_revision: str | None,
         top_k: int = 3,
+        retrieval_profile: str | None = "default",
     ) -> list[SearchResult]:
-        """Run tenant-scoped, revision-compatible exact pgvector cosine similarity search.
-
-        Requires a non-empty `tenant_id` and a verified `model_revision` so unknown
-        or legacy embeddings are never silently treated as compatible.
-        """
+        """Run tenant-scoped, profile-scoped, revision-compatible exact pgvector search."""
         tenant = require_tenant_id(tenant_id)
         if top_k < 1:
             raise ValueError("top_k must be >= 1.")
@@ -737,7 +776,8 @@ class PgVectorStore:
             label="query_vector",
         )
         literal = _format_vector_literal(query)
-        sql = """
+        profile_clause = "AND retrieval_profile = %s" if retrieval_profile is not None else ""
+        sql = f"""
             SELECT
                 chunk_id,
                 document_id::text,
@@ -750,16 +790,21 @@ class PgVectorStore:
                 file_format,
                 source_unit_type,
                 source_location,
-                section_title
+                section_title,
+                physical_page_number
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
               AND model_revision = %s
+              {profile_clause}
               AND truncated = FALSE
             ORDER BY embedding <=> %s::vector ASC, chunk_id ASC
             LIMIT %s;
         """
-        params: list[Any] = [literal, tenant, model_name.strip(), model_revision.strip(), literal, top_k]
+        params: list[Any] = [literal, tenant, model_name.strip(), model_revision.strip()]
+        if retrieval_profile is not None:
+            params.append(retrieval_profile.strip())
+        params.extend([literal, top_k])
         with self._conn.cursor() as cur:
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -779,6 +824,7 @@ class PgVectorStore:
                 source_unit_type=row[9] if len(row) > 9 else "page",
                 source_location=row[10] if len(row) > 10 else None,
                 section_title=row[11] if len(row) > 11 else None,
+                physical_page_number=int(row[12]) if len(row) > 12 and row[12] is not None else None,
             )
             for rank, row in enumerate(rows, start=1)
         ]
@@ -789,6 +835,7 @@ class PgVectorStore:
         tenant_id: str,
         model_name: str,
         model_revision: str | None,
+        retrieval_profile: str | None = "default",
     ) -> VectorIndex:
         """Load one tenant's compatible stored chunks into an immutable NumPy VectorIndex."""
         tenant = require_tenant_id(tenant_id)
@@ -796,7 +843,8 @@ class PgVectorStore:
             raise EmbeddingCompatibilityError(
                 f"A verified model_revision is required to load index for '{model_name}'."
             )
-        sql = """
+        profile_clause = "AND retrieval_profile = %s" if retrieval_profile is not None else ""
+        sql = f"""
             SELECT
                 chunk_id,
                 document_id::text,
@@ -815,15 +863,20 @@ class PgVectorStore:
                 file_format,
                 source_unit_type,
                 source_location,
-                section_title
+                section_title,
+                physical_page_number
             FROM chunks
             WHERE tenant_id = %s
               AND model_name = %s
               AND model_revision = %s
+              {profile_clause}
             ORDER BY chunk_id ASC;
         """
+        params: list[Any] = [tenant, model_name, model_revision.strip()]
+        if retrieval_profile is not None:
+            params.append(retrieval_profile.strip())
         with self._conn.cursor() as cur:
-            cur.execute(sql, (tenant, model_name, model_revision.strip()))
+            cur.execute(sql, params)
             rows = cur.fetchall()
 
         if not rows:
@@ -855,6 +908,7 @@ class PgVectorStore:
                 source_unit_type=row[15] if len(row) > 15 else "page",
                 source_location=row[16] if len(row) > 16 else None,
                 section_title=row[17] if len(row) > 17 else None,
+                physical_page_number=int(row[18]) if len(row) > 18 and row[18] is not None else None,
             )
             for row in rows
         ]
@@ -920,6 +974,7 @@ def compare_retrieval(
     *,
     tenant_id: str,
     top_k: int = 3,
+    retrieval_profile: str | None = "default",
 ) -> RetrievalComparison:
     """Compare tenant-scoped NumPy cosine ranking vs pgvector cosine ranking."""
     tenant = require_tenant_id(tenant_id)
@@ -940,6 +995,7 @@ def compare_retrieval(
             model_name=embedder.model_name,
             model_revision=embedder.model_revision,
             top_k=top_k,
+            retrieval_profile=retrieval_profile,
         )
     )
 
@@ -977,6 +1033,25 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE)
     parser.add_argument("--overlap", type=int, default=DEFAULT_OVERLAP)
+    parser.add_argument(
+        "--chunking-strategy",
+        default="fixed",
+        choices=["fixed", "token", "recursive", "semantic"],
+        help="Chunking strategy to use during --ingest.",
+    )
+    parser.add_argument("--max-tokens", type=int, default=180, help="Max tokens per chunk.")
+    parser.add_argument("--token-overlap", type=int, default=24, help="Token overlap.")
+    parser.add_argument(
+        "--retrieval-profile",
+        "--profile",
+        dest="retrieval_profile",
+        default="default",
+        help="Retrieval corpus/profile identifier (default: 'default').",
+    )
+    parser.add_argument("--recursive", action="store_true", help="Traverse subdirectories during --ingest.")
+    parser.add_argument("--no-ocr", action="store_true", help="Disable OCR fallback during --ingest.")
+    parser.add_argument("--no-tables", action="store_true", help="Disable structured PDF table extraction.")
+    parser.add_argument("--ocr-lang", default="eng", help="Tesseract OCR language code.")
     parser.add_argument("--offline", action="store_true", help="Load model from local cache only.")
     args = parser.parse_args()
 
@@ -1011,21 +1086,59 @@ def main() -> None:
             )
 
         if args.ingest:
-            pdf_paths = sorted(args.ingest.glob("*.pdf"))
-            if not pdf_paths:
-                raise SystemExit(f"No PDF files found in {args.ingest}")
-            for pdf_path in pdf_paths:
-                res = store.ingest_pdf(
-                    pdf_path,
+            from app.ingestion.batch_service import ingest_directory
+            from app.ingestion.chunkers import ChunkerConfig
+            from app.ingestion.document_loader import default_registry
+            from app.ingestion.ocr import OCRConfig
+
+            ocr_cfg = OCRConfig(enabled=not args.no_ocr, language=args.ocr_lang)
+            registry = default_registry(ocr_config=ocr_cfg, extract_tables=not args.no_tables)
+            chunk_cfg = ChunkerConfig(
+                strategy=args.chunking_strategy,
+                chunk_size=args.size,
+                chunk_overlap=args.overlap,
+                max_tokens=args.max_tokens,
+                token_overlap=args.token_overlap,
+            )
+            if args.ingest.is_file():
+                res = store.ingest_file(
+                    args.ingest,
                     embedder,
                     tenant_id=tenant,
                     size=args.size,
                     overlap=args.overlap,
+                    registry=registry,
+                    chunker_config=chunk_cfg,
+                    retrieval_profile=args.retrieval_profile,
                 )
                 print(
                     f"  [{res.status.upper()}] {res.document_name} | id={res.document_id} "
                     f"| chunks={res.chunk_count} {f'({res.reason})' if res.reason else ''}"
                 )
+            elif args.ingest.is_dir():
+                summary = ingest_directory(
+                    args.ingest,
+                    store,
+                    embedder,
+                    tenant_id=tenant,
+                    recursive=args.recursive,
+                    registry=registry,
+                    chunker_config=chunk_cfg,
+                    retrieval_profile=args.retrieval_profile,
+                )
+                for item in summary.files:
+                    print(
+                        f"  [{item.status.upper()}] {item.file_name} | units={item.source_units} "
+                        f"| chunks={item.chunks} {f'({item.reason})' if item.reason else ''}"
+                    )
+                print(
+                    f"Batch summary: discovered={summary.total_discovered}, "
+                    f"indexed={summary.indexed_count}, skipped={summary.skipped_count}, "
+                    f"unsupported={summary.unsupported_count}, failed={summary.failed_count}, "
+                    f"elapsed={summary.elapsed_seconds:.2f}s"
+                )
+            else:
+                raise SystemExit(f"Path not found: {args.ingest}")
             print(
                 f"Tenant '{tenant}' totals: "
                 f"{store.count_documents(tenant_id=tenant)} docs, "
@@ -1055,6 +1168,7 @@ def main() -> None:
                 tenant_id=tenant,
                 model_name=embedder.model_name,
                 model_revision=revision,
+                retrieval_profile=args.retrieval_profile,
             )
             ranked_pg: list[list[tuple[str, int]]] = []
             expected: list[tuple[str, int]] = []
@@ -1083,6 +1197,7 @@ def main() -> None:
                     model_name=embedder.model_name,
                     model_revision=revision,
                     top_k=args.top_k,
+                    retrieval_profile=args.retrieval_profile,
                 )
                 pg_latencies_ms.append((time.perf_counter() - t1) * 1000.0)
 
@@ -1129,10 +1244,15 @@ def main() -> None:
                 model_name=embedder.model_name,
                 model_revision=embedder.model_revision,
                 top_k=args.top_k,
+                retrieval_profile=args.retrieval_profile,
             )
             for res in results:
+                loc = (
+                    res.source_location
+                    or (f"page {res.physical_page_number or res.page_number}" if res.file_format == "pdf" else f"unit {res.page_number}")
+                )
                 print(
-                    f"[{res.rank}] {res.document_name} p{res.page_number} "
+                    f"[{res.rank}] {res.document_name} — {loc} "
                     f"({res.score:.4f}) {res.chunk_id}: {' '.join(res.text.split())}"
                 )
     finally:

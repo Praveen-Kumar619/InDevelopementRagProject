@@ -29,6 +29,7 @@ class Chunk:
     section_title: str | None = None
     chunking_strategy: str = "fixed"
     token_count: int | None = None
+    physical_page_number: int | None = None
 
 
 def split_text(text: str, size: int, overlap: int) -> list[str]:
@@ -94,6 +95,7 @@ def chunk_pages(
                     source_location=page.source_location or f"page {page.page_number}",
                     section_title=page.section_title,
                     chunking_strategy="fixed",
+                    physical_page_number=page.physical_page_number,
                 )
             )
     return chunks

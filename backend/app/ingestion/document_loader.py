@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import json
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
@@ -93,6 +95,7 @@ class SourceUnit:
             source_location=self.source_location.label,
             section_title=self.section_title,
             extraction_method=self.extraction_method,
+            physical_page_number=self.source_location.page_number,
         )
 
 
@@ -111,6 +114,7 @@ class LoadedDocument:
     tables: tuple[TableRecord, ...] = ()
     warnings: tuple[str, ...] = ()
     extraction_metadata: tuple[tuple[str, Any], ...] = field(default_factory=tuple)
+    extraction_status: str = "complete"  # "complete", "partial", "ocr_unavailable"
 
     def to_page_records(self) -> list[PageRecord]:
         """Convert all units to backward-compatible PageRecord objects."""
@@ -182,11 +186,13 @@ class PDFLoader:
         all_tables: list[TableRecord] = []
         doc_warnings: list[str] = []
         ocr_pages_used = 0
+        extraction_status = "complete"
 
-        needs_ocr_check = ocr_ready and any(
-            len("".join(p.text.split())) < ocr_cfg.min_native_chars for p in pages
+        min_chars = ocr_cfg.min_native_chars if ocr_cfg else 25
+        needs_page_inspection = any(
+            len("".join(p.text.split())) < min_chars for p in pages
         )
-        pdf_doc = pymupdf.open(path) if (needs_ocr_check or self.extract_tables) else None
+        pdf_doc = pymupdf.open(path) if (needs_page_inspection or self.extract_tables) else None
         try:
             for p in pages:
                 native_non_ws = len("".join(p.text.split()))
@@ -195,41 +201,55 @@ class PDFLoader:
                 unit_warnings: list[str] = []
                 page_tables: list[TableRecord] = []
 
-                if (
-                    pdf_doc is not None
-                    and ocr_ready
-                    and native_non_ws < ocr_cfg.min_native_chars
-                    and ocr_pages_used < ocr_cfg.max_pages
-                ):
-                    from PIL import Image
+                if pdf_doc is not None and native_non_ws < (ocr_cfg.min_native_chars if ocr_cfg else 25):
+                    if ocr_ready and ocr_pages_used < ocr_cfg.max_pages:
+                        from PIL import Image
 
-                    from app.ingestion.ocr import is_image_visually_blank, run_ocr_on_pil_image
+                        from app.ingestion.ocr import is_image_visually_blank, run_ocr_on_pil_image
 
-                    page_obj = pdf_doc[p.page_number - 1]
-                    pix = page_obj.get_pixmap(dpi=ocr_cfg.render_dpi)
-                    mode = "RGBA" if pix.alpha else "RGB"
-                    img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-                    if is_image_visually_blank(img):
-                        if not text:
-                            method = "blank_page"
-                    else:
-                        ocr_pages_used += 1
-                        ocr_res = run_ocr_on_pil_image(img, ocr_cfg)
-                        if ocr_res.text:
-                            text = ocr_res.text
-                            method = "tesseract_ocr"
-                        unit_warnings.extend(ocr_res.warnings)
-                        if ocr_res.mean_confidence is not None:
+                        page_obj = pdf_doc[p.page_number - 1]
+                        rect = page_obj.rect
+                        est_w = int((rect.width / 72.0) * ocr_cfg.render_dpi)
+                        est_h = int((rect.height / 72.0) * ocr_cfg.render_dpi)
+                        if est_w * est_h > ocr_cfg.max_image_pixels:
+                            extraction_status = "partial"
                             unit_warnings.append(
-                                f"ocr_mean_confidence={ocr_res.mean_confidence:.1f}"
+                                f"Skipped OCR on page {p.page_number}: estimated {est_w}x{est_h} pixels exceeds limit."
                             )
-                elif (
-                    ocr_cfg is not None
-                    and getattr(ocr_cfg, "enabled", False)
-                    and native_non_ws < ocr_cfg.min_native_chars
-                    and not ocr_ready
-                ):
-                    unit_warnings.append("Native text insufficient and local OCR is unavailable.")
+                        else:
+                            pix = page_obj.get_pixmap(dpi=ocr_cfg.render_dpi)
+                            mode = "RGBA" if pix.alpha else "RGB"
+                            img = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+                            if is_image_visually_blank(img):
+                                if not text:
+                                    method = "blank_page"
+                            else:
+                                ocr_pages_used += 1
+                                try:
+                                    ocr_res = run_ocr_on_pil_image(img, ocr_cfg)
+                                    if ocr_res.text:
+                                        text = ocr_res.text
+                                        method = "tesseract_ocr"
+                                    unit_warnings.extend(ocr_res.warnings)
+                                    if ocr_res.mean_confidence is not None:
+                                        unit_warnings.append(
+                                            f"ocr_mean_confidence={ocr_res.mean_confidence:.1f}"
+                                        )
+                                except Exception as ocr_err:
+                                    extraction_status = "partial"
+                                    unit_warnings.append(
+                                        f"OCR failed on page {p.page_number}: {type(ocr_err).__name__}"
+                                    )
+                    elif ocr_ready and ocr_pages_used >= ocr_cfg.max_pages:
+                        extraction_status = "partial"
+                        unit_warnings.append(
+                            f"Skipped OCR on page {p.page_number}: reached max_pages={ocr_cfg.max_pages}."
+                        )
+                    elif ocr_cfg is None or not getattr(ocr_cfg, "enabled", False) or not ocr_ready:
+                        # Distinguish blank pages vs image-only pages needing OCR
+                        if pdf_doc is not None and pdf_doc[p.page_number - 1].get_images(full=False):
+                            extraction_status = "ocr_unavailable"
+                            unit_warnings.append("Native text insufficient and local OCR is unavailable or disabled.")
                 elif (
                     pdf_doc is not None
                     and self.extract_tables
@@ -327,6 +347,7 @@ class PDFLoader:
             units=units,
             tables=tuple(all_tables),
             warnings=tuple(doc_warnings),
+            extraction_status=extraction_status,
         )
 
 
@@ -401,10 +422,46 @@ class DocumentLoaderRegistry:
         )
 
 
+def compute_extraction_fingerprint(loader: DocumentLoader) -> str:
+    """Compute a deterministic hash of extraction-relevant loader settings."""
+    payload: dict[str, Any] = {
+        "format": loader.format_name,
+        "loader_class": type(loader).__name__,
+        "loader_version": getattr(loader, "loader_version", "2.1.0"),
+        "text_cleaner_version": "1.0.0",
+    }
+    if hasattr(loader, "extract_tables"):
+        payload["extract_tables"] = bool(getattr(loader, "extract_tables"))
+    if hasattr(loader, "max_table_chars"):
+        payload["max_table_chars"] = int(getattr(loader, "max_table_chars"))
+    if hasattr(loader, "encodings"):
+        payload["encodings"] = list(getattr(loader, "encodings"))
+    ocr_cfg = getattr(loader, "ocr_config", None)
+    if ocr_cfg is not None:
+        from app.ingestion.ocr import is_ocr_available
+
+        enabled = bool(getattr(ocr_cfg, "enabled", False))
+        available = is_ocr_available(getattr(ocr_cfg, "tesseract_cmd", None)) if enabled else False
+        payload["ocr"] = {
+            "enabled": enabled,
+            "available": available,
+            "language": getattr(ocr_cfg, "language", "eng"),
+            "min_native_chars": getattr(ocr_cfg, "min_native_chars", 25),
+            "render_dpi": getattr(ocr_cfg, "render_dpi", 200),
+            "preprocess": getattr(ocr_cfg, "preprocess", True),
+            "grayscale": getattr(ocr_cfg, "grayscale", True),
+            "contrast_factor": getattr(ocr_cfg, "contrast_factor", 1.5),
+            "threshold": getattr(ocr_cfg, "threshold", None),
+        }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
 def default_registry(
     *,
     max_file_size_bytes: int = DEFAULT_MAX_FILE_SIZE_BYTES,
     ocr_config: Any | None = None,
+    extract_tables: bool = True,
 ) -> DocumentLoaderRegistry:
     """Create a DocumentLoaderRegistry with all built-in loaders registered."""
     from app.ingestion.docx_loader import DOCXLoader
@@ -413,7 +470,7 @@ def default_registry(
 
     active_ocr = ocr_config if ocr_config is not None else OCRConfig()
     registry = DocumentLoaderRegistry(max_file_size_bytes=max_file_size_bytes)
-    registry.register(PDFLoader(ocr_config=active_ocr))
+    registry.register(PDFLoader(ocr_config=active_ocr, extract_tables=extract_tables))
     registry.register(DOCXLoader())
     registry.register(TXTLoader())
     registry.register(ImageOCRLoader(ocr_config=active_ocr))

@@ -26,14 +26,16 @@ def serialize_table_rows(
     rows: tuple[tuple[str, ...], ...],
     *,
     caption: str | None = None,
+    starting_row_num: int = 1,
 ) -> str:
-    """Serialize table rows into header-aware text preserving row-column associations."""
+    """Serialize table rows into header-aware text preserving original row numbers."""
     lines: list[str] = []
     if caption:
         lines.append(f"Table: {caption}")
     if headers:
         lines.append("Columns: " + " | ".join(headers))
-    for row_idx, row in enumerate(rows, start=1):
+    for offset, row in enumerate(rows):
+        row_idx = starting_row_num + offset
         if headers and len(row) == len(headers):
             pairs = [f"{h}: {v}" for h, v in zip(headers, row) if v.strip()]
             lines.append(f"Row {row_idx}: " + ("; ".join(pairs) if pairs else " | ".join(row)))
@@ -42,17 +44,80 @@ def serialize_table_rows(
     return "\n".join(lines)
 
 
+def _split_oversized_single_row(
+    table: TableRecord,
+    row_num: int,
+    row: tuple[str, ...],
+    max_chars: int,
+) -> list[TableSerializationResult]:
+    """Split a single row that exceeds `max_chars` into header-preserving segments."""
+    prefix = ""
+    if table.caption:
+        prefix += f"Table: {table.caption}\n"
+    if table.headers:
+        prefix += "Columns: " + " | ".join(table.headers) + "\n"
+    row_prefix = f"Row {row_num}: "
+    avail = max(40, max_chars - len(prefix) - len(row_prefix))
+
+    row_body = (
+        "; ".join(f"{h}: {v}" for h, v in zip(table.headers, row) if v.strip())
+        if table.headers and len(row) == len(table.headers)
+        else " | ".join(row)
+    )
+    if len(prefix) + len(row_prefix) + len(row_body) <= max_chars:
+        return [
+            TableSerializationResult(
+                table_id=table.table_id,
+                location_label=f"{table.source_location.label}, row {row_num}",
+                text=prefix + row_prefix + row_body,
+                row_start=row_num,
+                row_end=row_num,
+            )
+        ]
+
+    # Split along word boundaries so each segment fits within max_chars.
+    words = row_body.split()
+    segments: list[TableSerializationResult] = []
+    buf: list[str] = []
+    for word in words:
+        candidate = " ".join(buf + [word])
+        if buf and len(candidate) > avail:
+            segments.append(
+                TableSerializationResult(
+                    table_id=table.table_id,
+                    location_label=f"{table.source_location.label}, row {row_num}",
+                    text=prefix + row_prefix + " ".join(buf),
+                    row_start=row_num,
+                    row_end=row_num,
+                )
+            )
+            buf = [word]
+        else:
+            buf.append(word)
+    if buf:
+        segments.append(
+            TableSerializationResult(
+                table_id=table.table_id,
+                location_label=f"{table.source_location.label}, row {row_num}",
+                text=prefix + row_prefix + " ".join(buf),
+                row_start=row_num,
+                row_end=row_num,
+            )
+        )
+    return segments
+
+
 def split_oversized_table(
     table: TableRecord,
     *,
     max_chars: int = DEFAULT_MAX_TABLE_CHARS,
 ) -> list[TableSerializationResult]:
-    """Split an oversized table along row boundaries while repeating column headers."""
+    """Split an oversized table along row boundaries while repeating column headers and original row numbers."""
     if max_chars < 100:
         raise ValueError("max_chars must be >= 100.")
 
     full_text = serialize_table_rows(table.headers, table.rows, caption=table.caption)
-    if len(full_text) <= max_chars or len(table.rows) <= 1:
+    if len(full_text) <= max_chars:
         return [
             TableSerializationResult(
                 table_id=table.table_id,
@@ -63,12 +128,6 @@ def split_oversized_table(
             )
         ]
 
-    header_prefix = ""
-    if table.caption:
-        header_prefix += f"Table: {table.caption}\n"
-    if table.headers:
-        header_prefix += "Columns: " + " | ".join(table.headers) + "\n"
-
     results: list[TableSerializationResult] = []
     batch_rows: list[tuple[str, ...]] = []
     batch_start = 1
@@ -76,23 +135,36 @@ def split_oversized_table(
     for idx, row in enumerate(table.rows, start=1):
         candidate_rows = tuple(batch_rows + [row])
         candidate_text = serialize_table_rows(
-            table.headers, candidate_rows, caption=table.caption
+            table.headers, candidate_rows, caption=table.caption, starting_row_num=batch_start
         )
-        if batch_rows and len(candidate_text) > max_chars:
-            row_end = idx - 1
-            results.append(
-                TableSerializationResult(
-                    table_id=table.table_id,
-                    location_label=f"{table.source_location.label}, rows {batch_start}-{row_end}",
-                    text=serialize_table_rows(
-                        table.headers, tuple(batch_rows), caption=table.caption
-                    ),
-                    row_start=batch_start,
-                    row_end=row_end,
+        if len(candidate_text) > max_chars:
+            if batch_rows:
+                row_end = idx - 1
+                results.append(
+                    TableSerializationResult(
+                        table_id=table.table_id,
+                        location_label=f"{table.source_location.label}, rows {batch_start}-{row_end}",
+                        text=serialize_table_rows(
+                            table.headers,
+                            tuple(batch_rows),
+                            caption=table.caption,
+                            starting_row_num=batch_start,
+                        ),
+                        row_start=batch_start,
+                        row_end=row_end,
+                    )
                 )
+                batch_rows = []
+            # Check if the single row by itself exceeds max_chars
+            single_text = serialize_table_rows(
+                table.headers, (row,), caption=table.caption, starting_row_num=idx
             )
-            batch_rows = [row]
-            batch_start = idx
+            if len(single_text) > max_chars:
+                results.extend(_split_oversized_single_row(table, idx, row, max_chars))
+                batch_start = idx + 1
+            else:
+                batch_rows = [row]
+                batch_start = idx
         else:
             batch_rows.append(row)
 
@@ -100,7 +172,7 @@ def split_oversized_table(
         row_end = len(table.rows)
         loc = (
             table.source_location.label
-            if not results
+            if not results and batch_start == 1
             else f"{table.source_location.label}, rows {batch_start}-{row_end}"
         )
         results.append(
@@ -108,7 +180,10 @@ def split_oversized_table(
                 table_id=table.table_id,
                 location_label=loc,
                 text=serialize_table_rows(
-                    table.headers, tuple(batch_rows), caption=table.caption
+                    table.headers,
+                    tuple(batch_rows),
+                    caption=table.caption,
+                    starting_row_num=batch_start,
                 ),
                 row_start=batch_start,
                 row_end=row_end,
@@ -119,12 +194,16 @@ def split_oversized_table(
 
 
 def _rects_overlap(b1: tuple[float, float, float, float], b2: tuple[float, float, float, float]) -> bool:
-    """Return True if two (x0, y0, x1, y1) bounding boxes overlap significantly."""
+    """Return True only when block `b1` has substantial area (>= 50%) inside table `b2`."""
     ix0 = max(b1[0], b2[0])
     iy0 = max(b1[1], b2[1])
     ix1 = min(b1[2], b2[2])
     iy1 = min(b1[3], b2[3])
-    return ix1 > ix0 and iy1 > iy0
+    if ix1 <= ix0 or iy1 <= iy0:
+        return False
+    inter_area = (ix1 - ix0) * (iy1 - iy0)
+    b1_area = max(1e-6, (b1[2] - b1[0]) * (b1[3] - b1[1]))
+    return (inter_area / b1_area) >= 0.5
 
 
 def extract_pdf_page_tables(

@@ -81,6 +81,16 @@
   - **Recommended default:** `token` (or `recursive` for long multi-section docs) — matches `fixed` accuracy while guaranteeing zero token-limit violations without semantic chunking's ~50–100x chunking latency overhead.
   - **Phase 2 Test Suite (103 unique tests, all passing):** 86 unit, 4 embedding, 1 OCR, 10 PostgreSQL, 2 Ollama/E2E.
 
+## Completed Phase 2.1 (Reliability, Citation Accuracy & Benchmark Integrity)
+- **Task 1 — Physical PDF page citations:** Separated logical `unit_index` (`page_number` in `document_pages`/`chunks` for collision-free FK) from `physical_page_number` across `SourceUnit`, `PageRecord`, `Chunk`, `EmbeddedChunk`, `SearchResult`, `Citation`, `PgVectorStore`, `prompts.py`, and `rag_pipeline.py`. PDF tables on page 1 now cite `page="1" location="page 1, table 1"` instead of `page="2"`.
+- **Tasks 2–3 — Repaired corpus (`data/eval_phase2_v2/`) & two-level benchmark (`docs/phase2_1_benchmark_results.json`):** Replaced raw `insert_text()` with wrapped auto-paginating `insert_textbox()`, added `validate_eval_dataset()` (26/26 answerable questions verified), and separated Document-level (`doc_hit_at_K`, `doc_mrr_at_5`) from Evidence-level (`evidence_hit_at_K`, `evidence_mrr_at_5`).
+  - **Corrected benchmark (19 answerable eval queries, `all-MiniLM-L6-v2`):**
+    - `fixed` / `token` / `recursive`: Doc Hit@1=`0.9474`, Doc Hit@3=`1.0`, Evidence Hit@1=`0.9474`, Evidence Hit@3=`1.0`, Evidence MRR@5=`0.9649` (chunking: `1.13` / `8.48` / `19.28` ms).
+    - `semantic`: Doc Hit@1=`0.9474`, Doc Hit@3=`1.0`, **but Evidence Hit@1=`0.8947`, Evidence Hit@3=`0.9474`, Evidence MRR@5=`0.9228`** (chunking: `633.18` ms).
+- **Tasks 4–6 — Extraction-aware dedup, retrieval profile isolation & CLI:** Added migration `006_phase_2_1_integrity` (`extraction_config_hash`, `retrieval_profile`, `extraction_status`, `physical_page_number`, partial unique index `WHERE extraction_status = 'complete'`). Connected `ingest_file()` / `ingest_directory()` to `pgvector_store` CLI with `--chunking-strategy`, `--retrieval-profile`, `--no-ocr`, `--no-tables`.
+- **Tasks 7–10 — Token limits, tables, OCR safety, Ollama validation:** Enforced `max_tokens <= embedder.max_seq_length`, added single-row table splitting with original row numbers and 50%-area overlap filtering, pre-render PDF pixel budget checks, and Ollama port/UTF-8/`done` validation.
+- **Phase 2.1 Test Suite (111 unique tests, all passing):** 93 unit (`4.88s`), 4 embedding (`21.36s`), 1 OCR (`6.26s`), 11 PostgreSQL (`25.02s`), 2 Ollama/E2E (`70.53s`).
+
 ## Planned (not yet implemented)
 - Phase 3: BM25, hybrid search, RRF, cross-encoder reranking.
 - Phase 4+: LangChain, LangGraph agentic orchestration, authentication/RBAC/RLS, RAGAS, FastAPI, React UI, Docker/CI.

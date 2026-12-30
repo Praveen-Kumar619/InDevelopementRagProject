@@ -33,6 +33,7 @@ class PageRecord:
     source_location: str | None = None
     section_title: str | None = None
     extraction_method: str = "native_pdf"
+    physical_page_number: int | None = None
 
 
 def compute_file_hash(path: Path, chunk_size: int = 65536) -> str:

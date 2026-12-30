@@ -64,6 +64,7 @@ class SearchResult:
     source_unit_type: str = "page"
     source_location: str | None = None
     section_title: str | None = None
+    physical_page_number: int | None = None
 
 
 @dataclass(frozen=True)
@@ -281,6 +282,7 @@ def search_index(
             source_unit_type=index.chunks[idx].source_unit_type,
             source_location=index.chunks[idx].source_location,
             section_title=index.chunks[idx].section_title,
+            physical_page_number=index.chunks[idx].physical_page_number,
         )
         for rank, idx in enumerate(ranked_indices[:top_k], start=1)
     ]

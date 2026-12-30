@@ -60,6 +60,7 @@ def ingest_directory(
     recursive: bool = False,
     registry: DocumentLoaderRegistry | None = None,
     chunker_config: ChunkerConfig | None = None,
+    retrieval_profile: str = "default",
     max_files: int = 500,
 ) -> BatchIngestionSummary:
     """Sequentially ingest a mixed-format directory with continue-on-error semantics."""
@@ -69,7 +70,6 @@ def ingest_directory(
 
     active_registry = registry if registry is not None else default_registry()
     cfg = chunker_config or ChunkerConfig(strategy="fixed")
-    cfg_hash = "" if cfg.strategy == "fixed" and cfg.chunk_size == 800 and cfg.chunk_overlap == 150 else cfg.config_hash()
 
     discovered = discover_files(folder, recursive=recursive)[:max_files]
     t0 = time.perf_counter()
@@ -96,48 +96,16 @@ def ingest_directory(
             continue
 
         try:
-            content_hash = compute_file_hash(path)
-            revision = embedder.model_revision
-            existing = store.find_indexed_document(
+            result = store.ingest_file(
+                path,
+                embedder,
                 tenant_id=tenant,
-                content_hash=content_hash,
-                model_name=embedder.model_name,
-                model_revision=revision,
-                chunk_size=cfg.chunk_size,
-                chunk_overlap=cfg.chunk_overlap,
-                chunking_strategy=cfg.strategy,
-                chunking_config_hash=cfg_hash,
+                size=cfg.chunk_size,
+                overlap=cfg.chunk_overlap,
+                registry=active_registry,
+                chunker_config=cfg,
+                retrieval_profile=retrieval_profile,
             )
-            if existing is not None:
-                skipped_count += 1
-                total_units += existing.page_count
-                total_chunks += existing.chunk_count
-                statuses.append(
-                    BatchFileStatus(
-                        file_name=path.name,
-                        file_path=str(path),
-                        status="skipped",
-                        source_units=existing.page_count,
-                        chunks=existing.chunk_count,
-                        reason="already_indexed",
-                    )
-                )
-                continue
-
-            loaded = active_registry.load(path, tenant_id=tenant)
-            pages = clean_pages(loaded.to_page_records())
-            chunks = chunk_pages_with_strategy(pages, cfg, embedder=embedder)
-            embedded = embedder.embed_chunks(chunks)
-            doc = _document_from_pages(
-                pages,
-                chunk_size=cfg.chunk_size,
-                chunk_overlap=cfg.chunk_overlap,
-                model_name=embedder.model_name,
-                model_revision=revision,
-                chunking_strategy=cfg.strategy,
-                chunking_config_hash=cfg_hash,
-            )
-            result = store.ingest_document(doc, pages, embedded)
             if result.status == "indexed":
                 indexed_count += 1
             else:
@@ -151,6 +119,7 @@ def ingest_directory(
                     status=result.status,
                     source_units=result.page_count,
                     chunks=result.chunk_count,
+                    reason=result.reason,
                 )
             )
         except Exception as error:

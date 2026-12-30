@@ -143,3 +143,19 @@
     `token` chunking (or `recursive` for long structured docs) is recommended over `semantic`
     because `semantic` produced lower Recall@3 (0.8947 vs 0.9474) and MRR@5 (0.9079 vs 0.9211)
     on our 20-doc corpus while taking 843.36 ms vs 7.55 ms for `token`.
+38. **Physical page numbers vs. logical unit indices (Phase 2.1):**
+    `document_pages.page_number` and `chunks.page_number` remain the 1-indexed logical unit
+    order so composite PKs `(tenant_id, document_id, document_version, page_number)` never
+    collide when one physical PDF page yields multiple units (e.g., narrative + table).
+    `physical_page_number` is stored separately for PDFs and used in all `<source>` and CLI
+    citations, while non-PDF formats keep `physical_page_number = NULL`.
+39. **Extraction-aware dedup & retrieval profile isolation (Phase 2.1, migration `006`):**
+    `documents` stores `extraction_config_hash` (canonical JSON hash of loader, OCR, table,
+    and cleaner settings), `retrieval_profile`, and `extraction_status`. A partial unique index
+    `WHERE extraction_status = 'complete'` ensures failed/partial extractions never block retries.
+    `search_similar()` and `load_tenant_index()` filter by `retrieval_profile` in SQL before
+    ranking so multiple chunking/extraction profiles never contaminate one another.
+40. **Two-level benchmark evaluation (Phase 2.1):**
+    Document-level Hit@K / MRR@K (deduplicated by `document_name`) is reported separately from
+    Evidence-level Hit@K / MRR@K (requiring `expected_substring` and `expected_row_context` in
+    the retrieved chunk). Ground-truth validation (`validate_eval_dataset()`) runs before scoring.

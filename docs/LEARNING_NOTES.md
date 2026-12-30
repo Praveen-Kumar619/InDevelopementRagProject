@@ -190,3 +190,20 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   chunking fragmented short policy files into more chunks (37 vs 30), slightly hurting Recall@3
   (0.8947 vs 0.9474) while adding ~100x chunking latency. Always measure before adopting
   complex algorithms.
+
+## Phase 2.1 — Ingestion Reliability, Citation Accuracy & Benchmark Integrity
+- **Physical page vs. logical unit index:** A single physical PDF page can produce multiple
+  logical units (e.g., narrative text + Table 1). Storage keys need a unique logical index,
+  while user-facing citations must report the real physical page (`page 1, table 1`), never
+  the logical unit number (`page 2`).
+- **Document retrieval vs. evidence retrieval:** Returning the right filename (`04_security_access.pdf`)
+  does not prove the retrieved chunk actually contains the answer (`60 days`). In our corrected
+  benchmark, `semantic` chunking scored `1.0` on Doc Hit@3 but `0.9474` on Evidence Hit@3
+  because it split a policy so a less-relevant chunk ranked higher.
+- **Ground-truth validation:** Always verify programmatically that synthetic/eval documents
+  actually contain the expected answer before running retrieval benchmarks—otherwise a
+  clipped PDF can hide behind document-level hits.
+- **Extraction-aware deduplication & retrieval profiles:** Hashing only file bytes + chunking
+  misses changes to OCR or table extraction settings. Combining `extraction_config_hash`
+  with `retrieval_profile` (filtered in SQL *before* top-K ranking) prevents stale or mixed
+  representations from polluting search results.

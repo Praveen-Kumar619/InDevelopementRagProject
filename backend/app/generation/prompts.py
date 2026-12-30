@@ -63,6 +63,7 @@ class Citation:
     score: float
     file_format: str = "pdf"
     source_location: str | None = None
+    physical_page_number: int | None = None
 
 
 def _sanitize_source_text(text: str) -> str:
@@ -106,11 +107,18 @@ def build_context_and_citations(
         safe_text = _sanitize_source_text(raw_text)
         safe_doc = _sanitize_attr(res.document_name)
         label = f"S{len(citations) + 1}"
-        if res.file_format != "pdf" and res.source_location:
+        if res.file_format == "pdf":
+            phys_page = res.physical_page_number or res.page_number
+            if res.source_location and res.source_location != f"page {phys_page}":
+                safe_loc = _sanitize_attr(res.source_location)
+                loc_attr = f'page="{phys_page}" location="{safe_loc}"'
+            else:
+                loc_attr = f'page="{phys_page}"'
+        elif res.source_location:
             safe_loc = _sanitize_attr(res.source_location)
             loc_attr = f'location="{safe_loc}"'
         else:
-            loc_attr = f'page="{res.page_number}"'
+            loc_attr = f'location="unit {res.page_number}"'
         block = (
             f'<source id="{label}" document="{safe_doc}" {loc_attr}>\n'
             f"{safe_text}\n"
@@ -135,6 +143,11 @@ def build_context_and_citations(
                 score=res.score,
                 file_format=res.file_format,
                 source_location=res.source_location,
+                physical_page_number=(
+                    (res.physical_page_number or res.page_number)
+                    if res.file_format == "pdf"
+                    else None
+                ),
             )
         )
 

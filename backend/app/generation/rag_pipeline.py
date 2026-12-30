@@ -1,6 +1,7 @@
 """End-to-end basic local RAG pipeline with tenant guards and strict citation validation."""
 
 import argparse
+import inspect
 import re
 import time
 from collections.abc import Sequence
@@ -303,6 +304,7 @@ def run_pgvector_rag(
     store: PgVectorStore,
     llm_client: ChatModel,
     top_k: int = 3,
+    retrieval_profile: str | None = "default",
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
     temperature: float = 0.0,
     num_predict: int = 512,
@@ -314,13 +316,15 @@ def run_pgvector_rag(
 
     t0 = time.perf_counter()
     query_vector = embedder.embed_query(query)
-    results = store.search_similar(
-        query_vector,
-        tenant_id=tenant,
-        model_name=embedder.model_name,
-        model_revision=embedder.model_revision,
-        top_k=top_k,
-    )
+    search_kwargs: dict[str, object] = {
+        "tenant_id": tenant,
+        "model_name": embedder.model_name,
+        "model_revision": embedder.model_revision,
+        "top_k": top_k,
+    }
+    if "retrieval_profile" in inspect.signature(store.search_similar).parameters:
+        search_kwargs["retrieval_profile"] = retrieval_profile
+    results = store.search_similar(query_vector, **search_kwargs)
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
     # Independent generation-boundary tenant check inside answer_from_results.
@@ -360,11 +364,12 @@ def format_rag_answer(result: RAGAnswer) -> str:
     if result.citations:
         lines.append("Citations (reference validity verified; factual grounding not yet automated):")
         for c in result.citations:
-            loc_str = (
-                f"— {c.source_location}"
-                if (c.file_format != "pdf" and c.source_location)
-                else f"p{c.page_number}"
-            )
+            if c.source_location:
+                loc_str = f"— {c.source_location}"
+            elif c.file_format == "pdf":
+                loc_str = f"— page {c.physical_page_number or c.page_number}"
+            else:
+                loc_str = f"— unit {c.page_number}"
             lines.append(
                 f"  [{c.label}] {c.document_name} {loc_str} "
                 f"(score={c.score:.4f}, doc={c.document_id} v{c.document_version}, chunk={c.chunk_id})"

@@ -418,6 +418,56 @@ def _apply_005_chunking_config(cur: Any) -> None:
     )
 
 
+def _apply_006_phase_2_1_integrity(cur: Any) -> None:
+    """Add physical_page_number, extraction_config_hash, extraction_status, and retrieval_profile."""
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_config_hash TEXT NOT NULL DEFAULT '';"
+    )
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS retrieval_profile TEXT NOT NULL DEFAULT 'default';"
+    )
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_status TEXT NOT NULL DEFAULT 'complete';"
+    )
+    cur.execute(
+        "ALTER TABLE documents ADD COLUMN IF NOT EXISTS extraction_warnings TEXT;"
+    )
+    cur.execute(
+        "ALTER TABLE document_pages ADD COLUMN IF NOT EXISTS physical_page_number INTEGER;"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS physical_page_number INTEGER;"
+    )
+    cur.execute(
+        "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS retrieval_profile TEXT NOT NULL DEFAULT 'default';"
+    )
+    cur.execute("DROP INDEX IF EXISTS uq_documents_tenant_content_config;")
+    cur.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_documents_tenant_content_config
+            ON documents (
+                tenant_id,
+                content_hash,
+                COALESCE(model_name, ''),
+                COALESCE(model_revision, ''),
+                chunk_size,
+                chunk_overlap,
+                chunking_strategy,
+                chunking_config_hash,
+                extraction_config_hash,
+                retrieval_profile
+            )
+            WHERE extraction_status = 'complete';
+        """
+    )
+    cur.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_chunks_tenant_profile_model
+            ON chunks (tenant_id, retrieval_profile, model_name, model_revision);
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -433,6 +483,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("004_milestone_8_unified_sources")
         if "005_milestone_12_chunking_config" not in report.applied_migrations:
             pending.append("005_milestone_12_chunking_config")
+        if "006_phase_2_1_integrity" not in report.applied_migrations:
+            pending.append("006_phase_2_1_integrity")
         return pending
 
     applied_now: list[str] = []
@@ -467,6 +519,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "005_milestone_12_chunking_config",
                         "Configuration-aware deduplication with chunking_strategy and chunking_config_hash",
+                    ),
+                    (
+                        "006_phase_2_1_integrity",
+                        "Physical page numbers, extraction-aware dedup, and retrieval profile isolation",
                     ),
                 ):
                     cur.execute(
@@ -535,6 +591,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("005_milestone_12_chunking_config")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("006_phase_2_1_integrity",),
+                )
+                if cur.fetchone() is None:
+                    _apply_006_phase_2_1_integrity(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "006_phase_2_1_integrity",
+                            "Physical page numbers, extraction-aware dedup, and retrieval profile isolation",
+                        ),
+                    )
+                    applied_now.append("006_phase_2_1_integrity")
     return applied_now
 
 
