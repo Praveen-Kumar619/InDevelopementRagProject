@@ -137,6 +137,8 @@ class EntraIDAuthProvider:
         api_audience: str,
         jwks_fetcher: Callable[[str], dict[str, Any]] | None = None,
         jwks_cache_ttl_seconds: int = 3600,
+        expected_scopes: frozenset[str] | set[str] | None = None,
+        expected_roles: frozenset[str] | set[str] | None = None,
     ) -> None:
         if not client_id or not client_id.strip():
             raise ValueError("Entra client_id must be non-empty.")
@@ -149,6 +151,8 @@ class EntraIDAuthProvider:
         self.api_audience = api_audience.strip()
         self._jwks_fetcher = jwks_fetcher or self._default_fetch_jwks
         self._jwks_cache_ttl = jwks_cache_ttl_seconds
+        self.expected_scopes = frozenset(expected_scopes) if expected_scopes else frozenset()
+        self.expected_roles = frozenset(expected_roles) if expected_roles else frozenset()
         self._jwks_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
     @staticmethod
@@ -156,22 +160,35 @@ class EntraIDAuthProvider:
         with urllib.request.urlopen(jwks_uri, timeout=10.0) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    def _get_signing_key(self, tid: str, kid: str) -> Any:
+    def _fetch_jwks(self, tid: str) -> dict[str, Any]:
         jwks_uri = f"https://login.microsoftonline.com/{tid}/discovery/v2.0/keys"
+        try:
+            jwks = self._jwks_fetcher(jwks_uri)
+        except Exception as err:
+            raise AuthenticationError(f"Failed to retrieve Entra JWKS: {err}") from err
+        self._jwks_cache[tid] = (time.monotonic(), jwks)
+        return jwks
+
+    def _get_signing_key(self, tid: str, kid: str) -> Any:
         now = time.monotonic()
         cached = self._jwks_cache.get(tid)
         if cached is not None and (now - cached[0]) < self._jwks_cache_ttl:
             jwks = cached[1]
+            used_cache = True
         else:
-            try:
-                jwks = self._jwks_fetcher(jwks_uri)
-            except Exception as err:
-                raise AuthenticationError(f"Failed to retrieve Entra JWKS: {err}") from err
-            self._jwks_cache[tid] = (now, jwks)
+            jwks = self._fetch_jwks(tid)
+            used_cache = False
 
         for key_dict in jwks.get("keys", []):
             if key_dict.get("kid") == kid:
                 return RSAAlgorithm.from_jwk(json.dumps(key_dict))
+
+        # Key rotation support: if `kid` missed in cache, force one refresh.
+        if used_cache:
+            jwks = self._fetch_jwks(tid)
+            for key_dict in jwks.get("keys", []):
+                if key_dict.get("kid") == kid:
+                    return RSAAlgorithm.from_jwk(json.dumps(key_dict))
         raise AuthenticationError("Unknown Entra token signing key (kid).")
 
     def verify_token(self, token: str | None) -> VerifiedTokenClaims:
@@ -209,8 +226,15 @@ class EntraIDAuthProvider:
             raise AuthenticationError(f"Invalid Entra access token: {err}") from err
 
         # Distinguish API access tokens (scp/roles present) from raw ID tokens.
-        if claims.get("aud") == self.client_id and not (claims.get("scp") or claims.get("roles")):
+        token_scp = set(str(claims.get("scp") or "").split()) if claims.get("scp") else set()
+        raw_roles = claims.get("roles")
+        token_roles = set(str(r) for r in raw_roles) if isinstance(raw_roles, list) else set()
+        if claims.get("aud") == self.client_id and not (token_scp or token_roles):
             raise AuthenticationError("ID tokens cannot be used as API access tokens.")
+        if self.expected_scopes and not (self.expected_scopes & token_scp):
+            raise AuthenticationError("Entra access token missing required delegated scope.")
+        if self.expected_roles and not (self.expected_roles & token_roles):
+            raise AuthenticationError("Entra access token missing required application role.")
         stable_sub = str(claims.get("oid") or claims.get("sub") or "").strip()
         if not stable_sub:
             raise AuthenticationError("Entra access token missing stable oid/sub identity.")

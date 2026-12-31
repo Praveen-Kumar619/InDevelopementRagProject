@@ -874,6 +874,293 @@ def _apply_008_phase_6_security_and_rls(cur: Any) -> None:
     )
 
 
+def _apply_009_phase_6_1_security_hardening(cur: Any) -> None:
+    """Phase 6.1 critical security hardening migration.
+
+    Fixes:
+    1. Replaces overly broad FOR ALL RLS policies on `document_pages`, `chunks`, and
+       `document_acls` with explicit operation-specific SELECT/INSERT/UPDATE/DELETE policies
+       (PostgreSQL OR-combines permissive FOR ALL policies with SELECT policies!).
+    2. Hardens `app_doc_read_allowed()` and adds `app_has_permission()` to verify active
+       user, active tenant, active tenant membership, RBAC permission, and DB-backed group
+       memberships inside the policy helper (with explicit deny precedence).
+    3. Restricts `document_acls` SELECT/write and `security_audit_events` SELECT by permission.
+    4. Adds directory-tenant-aware unique index on `external_identities`.
+    5. Revokes `users.password_hash` SELECT from `rag_runtime` (column-level least privilege).
+    """
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+
+    # 1. Directory-tenant-aware external identity uniqueness (prevents Entra cross-tid collision).
+    cur.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_external_identities_provider_tid_sub
+            ON external_identities (provider, COALESCE(external_tenant_id, ''), external_subject);
+        """
+    )
+
+    # 2. Helper: check active user + active tenant + active membership + RBAC permission.
+    # SECURITY INVOKER (default) with safe search_path to avoid privilege escalation.
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".app_has_permission(
+            p_tenant_id TEXT,
+            p_permission TEXT
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL OR p_tenant_id IS NULL THEN
+                RETURN FALSE;
+            END IF;
+            IF p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            RETURN EXISTS (
+                SELECT 1
+                FROM "{schema_name}".users u
+                JOIN "{schema_name}".tenant_memberships m
+                  ON m.user_id = u.user_id AND m.tenant_id = p_tenant_id
+                JOIN "{schema_name}".tenants t
+                  ON t.tenant_id = m.tenant_id
+                JOIN "{schema_name}".membership_roles mr
+                  ON mr.tenant_id = m.tenant_id AND mr.user_id = m.user_id
+                JOIN "{schema_name}".role_permissions rp
+                  ON rp.role_name = mr.role_name
+                WHERE u.user_id = v_user
+                  AND u.is_active = TRUE
+                  AND m.is_active = TRUE
+                  AND t.is_active = TRUE
+                  AND rp.permission_name = p_permission
+            );
+        END;
+        $$ LANGUAGE plpgsql STABLE SET search_path = "{schema_name}", pg_catalog;
+        """
+    )
+
+    # 3. Hardened `app_doc_read_allowed`: requires active identity/membership, tenant match,
+    # `document:read` permission, explicit allow ACL, and NO explicit deny ACL.
+    # Groups are resolved from DB `group_memberships` (not trusted solely from GUC string).
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".app_doc_read_allowed(
+            p_tenant_id TEXT,
+            p_document_id UUID,
+            p_document_version INTEGER
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL THEN
+                RETURN FALSE;
+            END IF;
+            IF p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            IF NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:read') THEN
+                RETURN FALSE;
+            END IF;
+            RETURN EXISTS (
+                SELECT 1
+                FROM "{schema_name}".document_acls a
+                WHERE a.tenant_id = p_tenant_id
+                  AND a.document_id = p_document_id
+                  AND a.document_version = p_document_version
+                  AND a.permission = 'read'
+                  AND a.effect = 'allow'
+                  AND (
+                      a.principal_type = 'tenant_wide'
+                      OR (a.principal_type = 'user' AND a.principal_id = v_user)
+                      OR (
+                          a.principal_type = 'group'
+                          AND EXISTS (
+                              SELECT 1 FROM "{schema_name}".group_memberships gm
+                              WHERE gm.tenant_id = p_tenant_id
+                                AND gm.group_id = a.principal_id
+                                AND gm.user_id = v_user
+                          )
+                      )
+                  )
+            ) AND NOT EXISTS (
+                SELECT 1
+                FROM "{schema_name}".document_acls d
+                WHERE d.tenant_id = p_tenant_id
+                  AND d.document_id = p_document_id
+                  AND d.document_version = p_document_version
+                  AND d.permission = 'read'
+                  AND d.effect = 'deny'
+                  AND (
+                      (d.principal_type = 'user' AND d.principal_id = v_user)
+                      OR (
+                          d.principal_type = 'group'
+                          AND EXISTS (
+                              SELECT 1 FROM "{schema_name}".group_memberships gm
+                              WHERE gm.tenant_id = p_tenant_id
+                                AND gm.group_id = d.principal_id
+                                AND gm.user_id = v_user
+                          )
+                      )
+                  )
+            );
+        END;
+        $$ LANGUAGE plpgsql STABLE SET search_path = "{schema_name}", pg_catalog;
+        """
+    )
+
+    # 4. Replace overly broad FOR ALL policies with explicit operation-specific policies!
+    cur.execute(
+        f"""
+        -- documents
+        DROP POLICY IF EXISTS p_documents_select ON documents;
+        CREATE POLICY p_documents_select ON documents
+            FOR SELECT USING ("{schema_name}".app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_documents_insert ON documents;
+        CREATE POLICY p_documents_insert ON documents
+            FOR INSERT WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:ingest'));
+
+        DROP POLICY IF EXISTS p_documents_update ON documents;
+        CREATE POLICY p_documents_update ON documents
+            FOR UPDATE USING ("{schema_name}".app_has_permission(tenant_id, 'document:update'))
+            WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:update'));
+
+        DROP POLICY IF EXISTS p_documents_delete ON documents;
+        CREATE POLICY p_documents_delete ON documents
+            FOR DELETE USING ("{schema_name}".app_has_permission(tenant_id, 'document:delete'));
+
+        -- document_pages (remove FOR ALL `p_pages_write` which bypassed `p_pages_select`!)
+        DROP POLICY IF EXISTS p_pages_write ON document_pages;
+        DROP POLICY IF EXISTS p_pages_select ON document_pages;
+        CREATE POLICY p_pages_select ON document_pages
+            FOR SELECT USING ("{schema_name}".app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_pages_insert ON document_pages;
+        CREATE POLICY p_pages_insert ON document_pages
+            FOR INSERT WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:ingest'));
+
+        DROP POLICY IF EXISTS p_pages_update ON document_pages;
+        CREATE POLICY p_pages_update ON document_pages
+            FOR UPDATE USING ("{schema_name}".app_has_permission(tenant_id, 'document:update'))
+            WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:update'));
+
+        DROP POLICY IF EXISTS p_pages_delete ON document_pages;
+        CREATE POLICY p_pages_delete ON document_pages
+            FOR DELETE USING ("{schema_name}".app_has_permission(tenant_id, 'document:delete'));
+
+        -- chunks (remove FOR ALL `p_chunks_write` which bypassed `p_chunks_select`!)
+        DROP POLICY IF EXISTS p_chunks_write ON chunks;
+        DROP POLICY IF EXISTS p_chunks_select ON chunks;
+        CREATE POLICY p_chunks_select ON chunks
+            FOR SELECT USING ("{schema_name}".app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_chunks_insert ON chunks;
+        CREATE POLICY p_chunks_insert ON chunks
+            FOR INSERT WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:ingest'));
+
+        DROP POLICY IF EXISTS p_chunks_update ON chunks;
+        CREATE POLICY p_chunks_update ON chunks
+            FOR UPDATE USING ("{schema_name}".app_has_permission(tenant_id, 'document:update'))
+            WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:update'));
+
+        DROP POLICY IF EXISTS p_chunks_delete ON chunks;
+        CREATE POLICY p_chunks_delete ON chunks
+            FOR DELETE USING ("{schema_name}".app_has_permission(tenant_id, 'document:delete'));
+
+        -- document_acls (non-recursive SELECT; writes require `document:acl:manage`)
+        DROP POLICY IF EXISTS p_acls_tenant ON document_acls;
+        DROP POLICY IF EXISTS p_acls_select ON document_acls;
+        CREATE POLICY p_acls_select ON document_acls
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND NULLIF(current_setting('app.user_id', TRUE), '') IS NOT NULL
+                AND (
+                    "{schema_name}".app_has_permission(tenant_id, 'document:acl:manage')
+                    OR principal_type = 'tenant_wide'
+                    OR (principal_type = 'user' AND principal_id = NULLIF(current_setting('app.user_id', TRUE), ''))
+                    OR (
+                        principal_type = 'group'
+                        AND EXISTS (
+                            SELECT 1 FROM "{schema_name}".group_memberships gm
+                            WHERE gm.tenant_id = document_acls.tenant_id
+                              AND gm.group_id = document_acls.principal_id
+                              AND gm.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                        )
+                    )
+                )
+            );
+
+        DROP POLICY IF EXISTS p_acls_insert ON document_acls;
+        CREATE POLICY p_acls_insert ON document_acls
+            FOR INSERT WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:acl:manage'));
+
+        DROP POLICY IF EXISTS p_acls_update ON document_acls;
+        CREATE POLICY p_acls_update ON document_acls
+            FOR UPDATE USING ("{schema_name}".app_has_permission(tenant_id, 'document:acl:manage'))
+            WITH CHECK ("{schema_name}".app_has_permission(tenant_id, 'document:acl:manage'));
+
+        DROP POLICY IF EXISTS p_acls_delete ON document_acls;
+        CREATE POLICY p_acls_delete ON document_acls
+            FOR DELETE USING ("{schema_name}".app_has_permission(tenant_id, 'document:acl:manage'));
+
+        -- security_audit_events (SELECT strictly requires `audit:read` in tenant!)
+        DROP POLICY IF EXISTS p_audit_select ON security_audit_events;
+        CREATE POLICY p_audit_select ON security_audit_events
+            FOR SELECT USING ("{schema_name}".app_has_permission(tenant_id, 'audit:read'));
+        """
+    )
+
+    # 5. Least-privilege grants for `rag_runtime` (revoke `users.password_hash` SELECT!).
+    cur.execute(
+        f'GRANT EXECUTE ON FUNCTION "{schema_name}".app_has_permission(TEXT, TEXT) TO rag_runtime;'
+    )
+    cur.execute(f'REVOKE SELECT ON "{schema_name}".users FROM rag_runtime;')
+    cur.execute(
+        f'GRANT SELECT (user_id, email, is_active, created_at) ON "{schema_name}".users TO rag_runtime;'
+    )
+
+
+def _apply_010_phase_6_1_external_identities_pk(cur: Any) -> None:
+    """Replace `external_identities` PK with directory-tenant-aware composite PK.
+
+    Runs inside `apply_migrations()` transaction so dropping the old PK and adding
+    the replacement `PRIMARY KEY (provider, external_tenant_id, external_subject)`
+    commit or roll back atomically. Raises explicitly if duplicates exist.
+    """
+    cur.execute(
+        """
+        DO $$
+        BEGIN
+            IF EXISTS (
+                SELECT 1
+                FROM external_identities
+                GROUP BY provider, COALESCE(external_tenant_id, ''), external_subject
+                HAVING COUNT(*) > 1
+            ) THEN
+                RAISE EXCEPTION 'Cannot migrate external_identities PK: duplicate (provider, external_tenant_id, external_subject) rows exist.';
+            END IF;
+        END $$;
+        """
+    )
+    cur.execute(
+        """
+        UPDATE external_identities
+        SET external_tenant_id = ''
+        WHERE external_tenant_id IS NULL;
+
+        ALTER TABLE external_identities
+            ALTER COLUMN external_tenant_id SET DEFAULT '',
+            ALTER COLUMN external_tenant_id SET NOT NULL;
+
+        ALTER TABLE external_identities
+            DROP CONSTRAINT IF EXISTS external_identities_pkey,
+            ADD CONSTRAINT external_identities_pkey
+                PRIMARY KEY (provider, external_tenant_id, external_subject);
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -895,6 +1182,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("007_phase_3_1_corpus_revisions")
         if "008_phase_6_security_and_rls" not in report.applied_migrations:
             pending.append("008_phase_6_security_and_rls")
+        if "009_phase_6_1_security_hardening" not in report.applied_migrations:
+            pending.append("009_phase_6_1_security_hardening")
+        if "010_phase_6_1_external_identities_pk" not in report.applied_migrations:
+            pending.append("010_phase_6_1_external_identities_pk")
         return pending
 
     applied_now: list[str] = []
@@ -913,6 +1204,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             if "documents" not in tables:
                 cur.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
                 _apply_008_phase_6_security_and_rls(cur)
+                _apply_009_phase_6_1_security_hardening(cur)
+                _apply_010_phase_6_1_external_identities_pk(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -942,6 +1235,14 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "008_phase_6_security_and_rls",
                         "Phase 6 users, tenants, RBAC, document ACLs, audit log, and PostgreSQL RLS",
+                    ),
+                    (
+                        "009_phase_6_1_security_hardening",
+                        "Operation-specific RLS policies, DB-backed group/permission checks, least-privilege grants",
+                    ),
+                    (
+                        "010_phase_6_1_external_identities_pk",
+                        "Directory-tenant-aware composite primary key on external_identities",
                     ),
                 ):
                     cur.execute(
@@ -1055,6 +1356,36 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("008_phase_6_security_and_rls")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("009_phase_6_1_security_hardening",),
+                )
+                if cur.fetchone() is None:
+                    _apply_009_phase_6_1_security_hardening(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "009_phase_6_1_security_hardening",
+                            "Operation-specific RLS policies, DB-backed group/permission checks, least-privilege grants",
+                        ),
+                    )
+                    applied_now.append("009_phase_6_1_security_hardening")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("010_phase_6_1_external_identities_pk",),
+                )
+                if cur.fetchone() is None:
+                    _apply_010_phase_6_1_external_identities_pk(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "010_phase_6_1_external_identities_pk",
+                            "Directory-tenant-aware composite primary key on external_identities",
+                        ),
+                    )
+                    applied_now.append("010_phase_6_1_external_identities_pk")
     return applied_now
 
 

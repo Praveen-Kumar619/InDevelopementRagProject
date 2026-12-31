@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -21,6 +23,104 @@ from app.security.exceptions import (
     ResourceAccessDeniedError,
 )
 from app.security.passwords import hash_password, verify_password
+
+AuthorizedResource = tuple[str, int]  # (document_id, document_version)
+_SAFE_ROLE_RE = re.compile(r"^[a-z_][a-z0-9_]{2,48}$")
+
+
+def get_app_database_url(explicit_url: str | None = None, *, strict: bool = True) -> str:
+    """Return the restricted runtime database URL (`APP_DATABASE_URL`).
+
+    When `strict=True` (default), never silently falls back to `DATABASE_URL` or
+    `MIGRATION_DATABASE_URL` so ordinary services cannot accidentally run as owner.
+    """
+    url = (explicit_url or os.environ.get("APP_DATABASE_URL") or "").strip()
+    if not url and not strict:
+        url = (os.environ.get("DATABASE_URL") or "").strip()
+    if not url:
+        raise AuthorizationError(
+            "APP_DATABASE_URL is not configured; refusing to fall back to privileged DATABASE_URL."
+        )
+    return url
+
+
+def verify_restricted_runtime_connection(conn: Any) -> dict[str, Any]:
+    """Fail closed if a runtime DB connection has superuser, BYPASSRLS, or table-owner privileges."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT current_user, session_user, r.rolsuper, r.rolbypassrls, r.rolcreaterole, r.rolcreatedb
+            FROM pg_roles r
+            WHERE r.rolname = current_user;
+            """
+        )
+        row = cur.fetchone()
+        if row is None:
+            raise AuthorizationError("Unable to verify PostgreSQL runtime role properties.")
+        current_user, session_user, is_super, bypass_rls, create_role, create_db = row
+        if is_super or bypass_rls or create_role or create_db:
+            raise AuthorizationError(
+                f"Database role '{current_user}' is over-privileged for ordinary runtime use."
+            )
+        cur.execute(
+            """
+            SELECT COUNT(*)
+            FROM pg_tables
+            WHERE schemaname = current_schema()
+              AND tablename IN ('documents', 'document_pages', 'chunks', 'document_acls', 'security_audit_events')
+              AND tableowner = current_user;
+            """
+        )
+        owned_count = int(cur.fetchone()[0])
+        if owned_count > 0:
+            raise AuthorizationError(
+                f"Database role '{current_user}' owns {owned_count} protected table(s); RLS would be bypassed."
+            )
+        return {
+            "current_user": str(current_user),
+            "session_user": str(session_user),
+            "rolsuper": bool(is_super),
+            "rolbypassrls": bool(bypass_rls),
+            "owned_protected_tables": owned_count,
+        }
+
+
+def provision_runtime_login(
+    admin_conn: Any,
+    *,
+    role_name: str,
+    password: str,
+    schema_name: str | None = None,
+) -> None:
+    """Bootstrap-only helper creating a restricted LOGIN role inheriting `rag_runtime`."""
+    if not _SAFE_ROLE_RE.match(role_name):
+        raise ValueError(f"Unsafe PostgreSQL role name: {role_name!r}")
+    if len(password) < 8:
+        raise ValueError("Runtime login password must be at least 8 characters.")
+    with admin_conn.transaction():
+        with admin_conn.cursor() as cur:
+            from psycopg import sql
+
+            cur.execute("SELECT current_schema();")
+            target_schema = schema_name or str(cur.fetchone()[0])
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
+            if cur.fetchone() is None:
+                stmt = sql.SQL(
+                    "CREATE ROLE {role} LOGIN PASSWORD {pw} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;"
+                ).format(role=sql.Identifier(role_name), pw=sql.Literal(password))
+            else:
+                stmt = sql.SQL(
+                    "ALTER ROLE {role} LOGIN PASSWORD {pw} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;"
+                ).format(role=sql.Identifier(role_name), pw=sql.Literal(password))
+            cur.execute(stmt)
+            cur.execute(sql.SQL("GRANT rag_runtime TO {role};").format(role=sql.Identifier(role_name)))
+            cur.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {sch} TO {role};").format(
+                    sch=sql.Identifier(target_schema), role=sql.Identifier(role_name)
+                )
+            )
 
 
 @contextlib.contextmanager
@@ -42,10 +142,17 @@ def rls_transaction(conn: Any, ctx: SecurityContext) -> Iterator[Any]:
             yield cur
 
 
-def acl_cache_fingerprint(ctx: SecurityContext, authorized_doc_ids: frozenset[str]) -> str:
-    """Compute a stable SHA-256 fingerprint of a user's current authorized document set."""
+def acl_cache_fingerprint(
+    ctx: SecurityContext,
+    authorized_resources: frozenset[AuthorizedResource] | frozenset[str],
+) -> str:
+    """Compute a stable SHA-256 fingerprint of a user's authorized `(doc_id, version)` set."""
+    items = sorted(
+        f"{r[0]}:v{r[1]}" if isinstance(r, tuple) else str(r)
+        for r in authorized_resources
+    )
     payload = json.dumps(
-        [ctx.tenant_id, ctx.user_id, sorted(authorized_doc_ids)],
+        [ctx.tenant_id, ctx.user_id, items],
         separators=(",", ":"),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
@@ -130,7 +237,7 @@ class SecurityRepository:
                     INSERT INTO external_identities (provider, external_subject, external_tenant_id, user_id)
                     VALUES (%s, %s, %s, %s);
                     """,
-                    (provider, external_subject, external_tenant_id, user_id),
+                    (provider, external_subject, external_tenant_id or "", user_id),
                 )
 
     def add_membership(self, tenant_id: str, user_id: str, role_name: str) -> None:
@@ -177,6 +284,36 @@ class SecurityRepository:
                     (tenant_id, group_id, user_id),
                 )
 
+    def _validate_acl_principal_in_tenant(
+        self,
+        cur: Any,
+        *,
+        tenant_id: str,
+        principal_type: str,
+        principal_id: str,
+    ) -> None:
+        """Prevent cross-tenant principal references in `document_acls`."""
+        if principal_type == "tenant_wide":
+            return
+        if principal_type == "user":
+            cur.execute(
+                "SELECT 1 FROM tenant_memberships WHERE tenant_id = %s AND user_id = %s;",
+                (tenant_id, principal_id),
+            )
+            if cur.fetchone() is None:
+                raise AuthorizationError(
+                    "ACL user principal does not belong to target tenant."
+                )
+        elif principal_type == "group":
+            cur.execute(
+                "SELECT 1 FROM groups WHERE tenant_id = %s AND group_id = %s;",
+                (tenant_id, principal_id),
+            )
+            if cur.fetchone() is None:
+                raise AuthorizationError(
+                    "ACL group principal does not belong to target tenant."
+                )
+
     def set_document_acl(
         self,
         *,
@@ -189,7 +326,11 @@ class SecurityRepository:
         permission: str = "read",
         actor: SecurityContext | None = None,
     ) -> None:
-        """Grant or deny access to a specific document version (tenant-consistent)."""
+        """Grant or deny access to a specific document version (tenant-consistent).
+
+        NOTE: For ordinary application calls, use `set_document_acl_authorized(actor, ...)`,
+        which strictly requires a verified actor and prevents `document_manager` self-grants.
+        """
         if actor is not None:
             actor.require_tenant_match(tenant_id)
             actor.require_permission(Permission.DOCUMENT_ACL_MANAGE, action="document:acl:manage")
@@ -200,6 +341,12 @@ class SecurityRepository:
         pid = "*" if principal_type == "tenant_wide" else principal_id.strip()
         with self._conn.transaction():
             with self._conn.cursor() as cur:
+                self._validate_acl_principal_in_tenant(
+                    cur,
+                    tenant_id=tenant_id,
+                    principal_type=principal_type,
+                    principal_id=pid,
+                )
                 cur.execute(
                     """
                     INSERT INTO document_acls (
@@ -223,6 +370,78 @@ class SecurityRepository:
                 target_resource_id=f"{document_id}:v{document_version}",
                 correlation_id=actor.correlation_id,
             )
+
+    def set_document_acl_authorized(
+        self,
+        actor: SecurityContext | None,
+        *,
+        tenant_id: str,
+        document_id: str,
+        document_version: int,
+        principal_type: str,
+        principal_id: str = "*",
+        effect: str = "allow",
+        permission: str = "read",
+    ) -> None:
+        """Strictly authorized ACL update requiring a verified `SecurityContext` actor."""
+        if actor is None:
+            self.audit.record(
+                event_type="acl.update_denied",
+                outcome="denied",
+                reason_code="missing_actor",
+                tenant_id=tenant_id,
+                target_resource_type="document",
+                target_resource_id=f"{document_id}:v{document_version}",
+            )
+            raise AuthorizationError("Verified actor SecurityContext is required to modify ACLs.")
+        fresh = self.refresh_security_context(actor)
+        try:
+            fresh.require_tenant_match(tenant_id)
+            fresh.require_permission(Permission.DOCUMENT_ACL_MANAGE, action="document:acl:manage")
+        except AuthorizationError:
+            self.audit.record(
+                event_type="acl.update_denied",
+                outcome="denied",
+                reason_code="insufficient_permission",
+                actor_user_id=fresh.user_id,
+                tenant_id=tenant_id,
+                target_resource_type="document",
+                target_resource_id=f"{document_id}:v{document_version}",
+                correlation_id=fresh.correlation_id,
+            )
+            raise
+        # Prevent non-admin document_manager from self-granting access to a restricted doc!
+        if (
+            "tenant_admin" not in fresh.roles
+            and effect == "allow"
+            and principal_type == "user"
+            and principal_id.strip() == fresh.user_id
+        ):
+            allowed_versions = self.resolve_authorized_document_versions(fresh)
+            if (document_id, document_version) not in allowed_versions:
+                self.audit.record(
+                    event_type="acl.update_denied",
+                    outcome="denied",
+                    reason_code="self_grant_restricted_document",
+                    actor_user_id=fresh.user_id,
+                    tenant_id=tenant_id,
+                    target_resource_type="document",
+                    target_resource_id=f"{document_id}:v{document_version}",
+                    correlation_id=fresh.correlation_id,
+                )
+                raise AuthorizationError(
+                    "Document managers cannot self-grant access to restricted documents they cannot already read."
+                )
+        self.set_document_acl(
+            tenant_id=tenant_id,
+            document_id=document_id,
+            document_version=document_version,
+            principal_type=principal_type,
+            principal_id=principal_id,
+            effect=effect,
+            permission=permission,
+            actor=fresh,
+        )
 
     def revoke_document_acl(
         self,
@@ -252,7 +471,19 @@ class SecurityRepository:
                     """,
                     (tenant_id, document_id, document_version, principal_type, principal_id, permission),
                 )
-                return int(cur.rowcount or 0)
+                deleted = int(cur.rowcount or 0)
+        if actor is not None:
+            self.audit.record(
+                event_type="acl.revoked",
+                outcome="success",
+                reason_code="revoked" if deleted else "not_found",
+                actor_user_id=actor.user_id,
+                tenant_id=tenant_id,
+                target_resource_type="document",
+                target_resource_id=f"{document_id}:v{document_version}",
+                correlation_id=actor.correlation_id,
+            )
+        return deleted
 
     def assign_role(
         self,
@@ -263,12 +494,26 @@ class SecurityRepository:
         role_name: str,
     ) -> None:
         """Assign a tenant-scoped role enforcing no self-escalation or cross-tenant grants."""
-        require_can_assign_role(
-            actor,
-            target_user_id=target_user_id,
-            target_tenant_id=target_tenant_id,
-            role_to_assign=role_name,
-        )
+        fresh = self.refresh_security_context(actor)
+        try:
+            require_can_assign_role(
+                fresh,
+                target_user_id=target_user_id,
+                target_tenant_id=target_tenant_id,
+                role_to_assign=role_name,
+            )
+        except AuthorizationError:
+            self.audit.record(
+                event_type="role.assign_denied",
+                outcome="denied",
+                reason_code="policy_violation",
+                actor_user_id=fresh.user_id,
+                tenant_id=target_tenant_id,
+                target_resource_type="user",
+                target_resource_id=target_user_id,
+                correlation_id=fresh.correlation_id,
+            )
+            raise
         with self._conn.transaction():
             with self._conn.cursor() as cur:
                 cur.execute(
@@ -283,11 +528,11 @@ class SecurityRepository:
             event_type="role.assigned",
             outcome="success",
             reason_code=role_name,
-            actor_user_id=actor.user_id,
+            actor_user_id=fresh.user_id,
             tenant_id=target_tenant_id,
             target_resource_type="user",
             target_resource_id=target_user_id,
-            correlation_id=actor.correlation_id,
+            correlation_id=fresh.correlation_id,
         )
 
     # --- Resolution & Authorization ---
@@ -298,9 +543,10 @@ class SecurityRepository:
         provider: str,
         subject: str,
         tenant_id: str,
+        external_tenant_id: str | None = None,
         correlation_id: str | None = None,
     ) -> SecurityContext:
-        """Map verified identity `(provider, subject)` + `tenant_id` to active SecurityContext."""
+        """Map verified identity `(provider, external_tenant_id, subject)` + `tenant_id` to active SecurityContext."""
         with self._conn.cursor() as cur:
             if provider == "local_jwt":
                 cur.execute(
@@ -313,9 +559,11 @@ class SecurityRepository:
                     SELECT u.user_id, u.is_active
                     FROM external_identities e
                     JOIN users u ON u.user_id = e.user_id
-                    WHERE e.provider = %s AND e.external_subject = %s;
+                    WHERE e.provider = %s
+                      AND e.external_subject = %s
+                      AND COALESCE(e.external_tenant_id, '') = COALESCE(%s, '');
                     """,
-                    (provider, subject),
+                    (provider, subject, external_tenant_id),
                 )
             u_row = cur.fetchone()
             if u_row is None or not u_row[1]:
@@ -371,18 +619,62 @@ class SecurityRepository:
             correlation_id=correlation_id or "",
         )
 
-    def resolve_authorized_document_ids(self, ctx: SecurityContext) -> frozenset[str]:
-        """Return document IDs within `ctx.tenant_id` explicitly allowing read access.
-
-        Precedence: explicit `deny` for user/group overrides any `allow` (user/group/tenant_wide).
-        Default policy: RESTRICTED (no ACL row => no access).
-        """
-        ctx.require_permission(Permission.DOCUMENT_READ, action="document:read")
-        groups = list(ctx.group_ids)
+    def refresh_security_context(self, ctx: SecurityContext) -> SecurityContext:
+        """Re-resolve active user, tenant, membership, roles, and groups from PostgreSQL."""
+        if not ctx.is_active:
+            raise AuthorizationError("SecurityContext is inactive.")
         with self._conn.cursor() as cur:
+            cur.execute("SELECT is_active FROM users WHERE user_id = %s;", (ctx.user_id,))
+            u_row = cur.fetchone()
+            if u_row is None or not u_row[0]:
+                raise AuthenticationError("User identity is disabled or no longer exists.")
+
             cur.execute(
                 """
-                SELECT DISTINCT a.document_id::text
+                SELECT m.is_active, t.is_active
+                FROM tenant_memberships m
+                JOIN tenants t ON t.tenant_id = m.tenant_id
+                WHERE m.tenant_id = %s AND m.user_id = %s;
+                """,
+                (ctx.tenant_id, ctx.user_id),
+            )
+            m_row = cur.fetchone()
+            if m_row is None or not m_row[0] or not m_row[1]:
+                raise AuthorizationError("Tenant membership is inactive or revoked.")
+
+            cur.execute(
+                "SELECT role_name FROM membership_roles WHERE tenant_id = %s AND user_id = %s;",
+                (ctx.tenant_id, ctx.user_id),
+            )
+            roles = frozenset(str(r[0]) for r in cur.fetchall())
+            cur.execute(
+                "SELECT group_id FROM group_memberships WHERE tenant_id = %s AND user_id = %s;",
+                (ctx.tenant_id, ctx.user_id),
+            )
+            groups = frozenset(str(r[0]) for r in cur.fetchall())
+
+        return SecurityContext(
+            user_id=ctx.user_id,
+            tenant_id=ctx.tenant_id,
+            roles=roles,
+            permissions=resolve_permissions(roles),
+            auth_provider=ctx.auth_provider,
+            group_ids=groups,
+            is_active=True,
+            correlation_id=ctx.correlation_id,
+        )
+
+    def resolve_authorized_document_versions(
+        self, ctx: SecurityContext
+    ) -> frozenset[AuthorizedResource]:
+        """Return exact `(document_id, document_version)` pairs authorized for `ctx`."""
+        fresh = self.refresh_security_context(ctx)
+        fresh.require_permission(Permission.DOCUMENT_READ, action="document:read")
+        groups = list(fresh.group_ids)
+        with rls_transaction(self._conn, fresh) as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT a.document_id::text, a.document_version
                 FROM document_acls a
                 WHERE a.tenant_id = %s
                   AND a.permission = 'read'
@@ -406,14 +698,24 @@ class SecurityRepository:
                         )
                   );
                 """,
-                (ctx.tenant_id, ctx.user_id, groups, ctx.user_id, groups),
+                (fresh.tenant_id, fresh.user_id, groups, fresh.user_id, groups),
             )
-            return frozenset(str(r[0]) for r in cur.fetchall())
+            return frozenset((str(r[0]), int(r[1])) for r in cur.fetchall())
 
-    def require_document_read(self, ctx: SecurityContext, document_id: str) -> None:
-        """Raise ResourceAccessDeniedError if `ctx` cannot read `document_id`."""
-        authorized = self.resolve_authorized_document_ids(ctx)
-        if document_id not in authorized:
+    def resolve_authorized_document_ids(self, ctx: SecurityContext) -> frozenset[str]:
+        """Return document IDs with at least one authorized version (prefer versioned API)."""
+        return frozenset(doc_id for doc_id, _ver in self.resolve_authorized_document_versions(ctx))
+
+    def require_document_read(
+        self, ctx: SecurityContext, document_id: str, document_version: int | None = None
+    ) -> None:
+        """Raise ResourceAccessDeniedError if `ctx` cannot read `document_id` (or version)."""
+        authorized = self.resolve_authorized_document_versions(ctx)
+        if document_version is not None:
+            allowed = (document_id, int(document_version)) in authorized
+        else:
+            allowed = any(d_id == document_id for d_id, _v in authorized)
+        if not allowed:
             self.audit.record(
                 event_type="authz.document_denied",
                 outcome="denied",
@@ -421,8 +723,55 @@ class SecurityRepository:
                 actor_user_id=ctx.user_id,
                 tenant_id=ctx.tenant_id,
                 target_resource_type="document",
-                target_resource_id=document_id,
+                target_resource_id=f"{document_id}:v{document_version}" if document_version is not None else document_id,
                 correlation_id=ctx.correlation_id,
             )
             raise ResourceAccessDeniedError("Access to requested document is denied.")
+
+    def read_audit_events(self, actor: SecurityContext, *, limit: int = 100) -> list[dict[str, Any]]:
+        """Read tenant-scoped security audit events (strictly requires `audit:read`)."""
+        fresh = self.refresh_security_context(actor)
+        try:
+            fresh.require_permission(Permission.AUDIT_READ, action="audit:read")
+        except AuthorizationError:
+            self.audit.record(
+                event_type="audit.read_denied",
+                outcome="denied",
+                reason_code="missing_audit_read",
+                actor_user_id=fresh.user_id,
+                tenant_id=fresh.tenant_id,
+                correlation_id=fresh.correlation_id,
+            )
+            raise
+        bounded = max(1, min(int(limit), 500))
+        with rls_transaction(self._conn, fresh) as cur:
+            cur.execute(
+                """
+                SELECT event_id::text, event_type, outcome, reason_code, actor_user_id,
+                       tenant_id, target_resource_type, target_resource_id,
+                       correlation_id, details_json, created_at
+                FROM security_audit_events
+                WHERE tenant_id = %s
+                ORDER BY created_at DESC
+                LIMIT %s;
+                """,
+                (fresh.tenant_id, bounded),
+            )
+            rows = cur.fetchall()
+        return [
+            {
+                "event_id": r[0],
+                "event_type": r[1],
+                "outcome": r[2],
+                "reason_code": r[3],
+                "actor_user_id": r[4],
+                "tenant_id": r[5],
+                "target_resource_type": r[6],
+                "target_resource_id": r[7],
+                "correlation_id": r[8],
+                "details": r[9] if isinstance(r[9], dict) else {},
+                "created_at": str(r[10]),
+            }
+            for r in rows
+        ]
 

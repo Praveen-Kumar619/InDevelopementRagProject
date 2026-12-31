@@ -55,12 +55,16 @@ jobs:
             --configs B_hybrid_rerank_rag \
             --metrics faithfulness answer_relevancy context_precision context_recall \
             --output-dir artifacts/candidate_eval_${{ github.run_id }}
-      - name: Gate candidate against approved baseline
+      - name: Gate candidate against approved modern baseline (fails closed if missing)
         env:
           PYTHONPATH: backend
         run: |
+          if [ ! -f docs/phase5_1_approved_baseline.json ]; then
+            echo "ERROR: Approved modern baseline docs/phase5_1_approved_baseline.json is missing. Promote explicitly before gating." >&2
+            exit 2
+          fi
           python -m app.evaluation.regression \
-            --baseline docs/phase5_regression_baseline.json \
+            --baseline docs/phase5_1_approved_baseline.json \
             --candidate artifacts/candidate_eval_${{ github.run_id }}/benchmark_results.json \
             --config B_hybrid_rerank_rag \
             --require-ragas faithfulness answer_relevancy context_precision context_recall \

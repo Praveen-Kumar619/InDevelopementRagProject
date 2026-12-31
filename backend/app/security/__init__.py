@@ -18,9 +18,13 @@ from app.security.exceptions import (
 )
 from app.security.passwords import hash_password, verify_password
 from app.security.repository import (
+    AuthorizedResource,
     SecurityRepository,
     acl_cache_fingerprint,
+    get_app_database_url,
+    provision_runtime_login,
     rls_transaction,
+    verify_restricted_runtime_connection,
 )
 from app.security.secrets import (
     AzureKeyVaultSecretProvider,
@@ -33,6 +37,7 @@ __all__ = [
     "AuditLogger",
     "AuthenticationError",
     "AuthorizationError",
+    "AuthorizedResource",
     "AzureKeyVaultSecretProvider",
     "EntraIDAuthProvider",
     "EnvSecretProvider",
@@ -47,10 +52,13 @@ __all__ = [
     "SecurityRepository",
     "VerifiedTokenClaims",
     "acl_cache_fingerprint",
+    "get_app_database_url",
     "hash_password",
+    "provision_runtime_login",
     "require_can_assign_role",
     "resolve_permissions",
     "rls_transaction",
     "verify_password",
+    "verify_restricted_runtime_connection",
 ]
 
