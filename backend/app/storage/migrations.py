@@ -1161,6 +1161,153 @@ def _apply_010_phase_6_1_external_identities_pk(cur: Any) -> None:
     )
 
 
+def _apply_011_phase_7_conversations_and_jobs(cur: Any) -> None:
+    """Add Phase 7 persistent conversations, citations, evidence provenance, and ingestion jobs.
+
+    Non-destructive: preserves all existing tables and rows. Enables tenant + owner RLS
+    on conversation tables and grants least-privilege access to `rag_runtime`.
+    """
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS conversations (
+            conversation_id UUID PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants (tenant_id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+            retrieval_profile TEXT NOT NULL DEFAULT 'default',
+            title TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_conversations_owner
+            ON conversations (tenant_id, user_id, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS conversation_messages (
+            message_id UUID PRIMARY KEY,
+            conversation_id UUID NOT NULL REFERENCES conversations (conversation_id) ON DELETE CASCADE,
+            tenant_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+            content TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'answered',
+            verification_status TEXT NOT NULL DEFAULT 'unverified',
+            latency_ms DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+            retrieval_attempts INTEGER NOT NULL DEFAULT 0,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_time
+            ON conversation_messages (conversation_id, created_at ASC);
+
+        CREATE TABLE IF NOT EXISTS message_citations (
+            id BIGSERIAL PRIMARY KEY,
+            message_id UUID NOT NULL REFERENCES conversation_messages (message_id) ON DELETE CASCADE,
+            conversation_id UUID NOT NULL REFERENCES conversations (conversation_id) ON DELETE CASCADE,
+            tenant_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            document_id UUID NOT NULL,
+            document_version INTEGER NOT NULL,
+            document_name TEXT NOT NULL,
+            page_number INTEGER NOT NULL,
+            physical_page_number INTEGER,
+            source_location TEXT,
+            file_format TEXT NOT NULL DEFAULT 'pdf',
+            excerpt TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_msg_citations_msg
+            ON message_citations (message_id);
+
+        CREATE TABLE IF NOT EXISTS message_evidence_resources (
+            message_id UUID NOT NULL REFERENCES conversation_messages (message_id) ON DELETE CASCADE,
+            tenant_id TEXT NOT NULL,
+            document_id UUID NOT NULL,
+            document_version INTEGER NOT NULL,
+            PRIMARY KEY (message_id, document_id, document_version)
+        );
+
+        CREATE TABLE IF NOT EXISTS ingestion_jobs (
+            job_id UUID PRIMARY KEY,
+            tenant_id TEXT NOT NULL REFERENCES tenants (tenant_id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+            filename TEXT NOT NULL,
+            file_format TEXT NOT NULL,
+            retrieval_profile TEXT NOT NULL DEFAULT 'default',
+            status TEXT NOT NULL CHECK (status IN ('queued', 'processing', 'completed', 'failed', 'cancelled', 'interrupted')),
+            document_id UUID,
+            document_version INTEGER,
+            error_message TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_tenant_time
+            ON ingestion_jobs (tenant_id, created_at DESC);
+        """
+    )
+
+    cur.execute(
+        """
+        ALTER TABLE conversations ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE conversation_messages ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE message_citations ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE message_evidence_resources ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE ingestion_jobs ENABLE ROW LEVEL SECURITY;
+
+        DROP POLICY IF EXISTS p_conv_owner ON conversations;
+        CREATE POLICY p_conv_owner ON conversations
+            FOR ALL
+            USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            )
+            WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+
+        DROP POLICY IF EXISTS p_conv_msg_owner ON conversation_messages;
+        CREATE POLICY p_conv_msg_owner ON conversation_messages
+            FOR ALL
+            USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            )
+            WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+
+        DROP POLICY IF EXISTS p_msg_cit_tenant ON message_citations;
+        CREATE POLICY p_msg_cit_tenant ON message_citations
+            FOR ALL
+            USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_msg_ev_tenant ON message_evidence_resources;
+        CREATE POLICY p_msg_ev_tenant ON message_evidence_resources
+            FOR ALL
+            USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_ing_jobs_tenant ON ingestion_jobs;
+        CREATE POLICY p_ing_jobs_tenant ON ingestion_jobs
+            FOR ALL
+            USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+        """
+    )
+
+    cur.execute(
+        f'GRANT SELECT, INSERT, UPDATE, DELETE ON '
+        f'"{schema_name}".conversations, "{schema_name}".conversation_messages, '
+        f'"{schema_name}".message_citations, "{schema_name}".message_evidence_resources, '
+        f'"{schema_name}".ingestion_jobs TO rag_runtime;'
+    )
+    cur.execute(
+        f'GRANT USAGE, SELECT ON SEQUENCE "{schema_name}".message_citations_id_seq TO rag_runtime;'
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -1186,6 +1333,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("009_phase_6_1_security_hardening")
         if "010_phase_6_1_external_identities_pk" not in report.applied_migrations:
             pending.append("010_phase_6_1_external_identities_pk")
+        if "011_phase_7_conversations_and_jobs" not in report.applied_migrations:
+            pending.append("011_phase_7_conversations_and_jobs")
         return pending
 
     applied_now: list[str] = []
@@ -1206,6 +1355,7 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                 _apply_008_phase_6_security_and_rls(cur)
                 _apply_009_phase_6_1_security_hardening(cur)
                 _apply_010_phase_6_1_external_identities_pk(cur)
+                _apply_011_phase_7_conversations_and_jobs(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -1243,6 +1393,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "010_phase_6_1_external_identities_pk",
                         "Directory-tenant-aware composite primary key on external_identities",
+                    ),
+                    (
+                        "011_phase_7_conversations_and_jobs",
+                        "Phase 7 persistent conversations, citations, evidence provenance, and ingestion jobs",
                     ),
                 ):
                     cur.execute(
@@ -1386,6 +1540,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("010_phase_6_1_external_identities_pk")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("011_phase_7_conversations_and_jobs",),
+                )
+                if cur.fetchone() is None:
+                    _apply_011_phase_7_conversations_and_jobs(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "011_phase_7_conversations_and_jobs",
+                            "Phase 7 persistent conversations, citations, evidence provenance, and ingestion jobs",
+                        ),
+                    )
+                    applied_now.append("011_phase_7_conversations_and_jobs")
     return applied_now
 
 

@@ -161,10 +161,20 @@ class AgenticNodes:
         retriever: HybridRetriever,
         chat_model: LocalOllamaChatModel,
         config: AgenticConfig,
+        *,
+        candidate_authorizer: Any | None = None,
     ) -> None:
         self.retriever = retriever
         self.chat_model = chat_model
         self.config = config
+        self._candidate_authorizer = candidate_authorizer
+
+    def _authorize_candidates(
+        self, candidates: list[SearchResult], tenant_id: str, stage: str
+    ) -> list[SearchResult]:
+        if self._candidate_authorizer is None or not candidates:
+            return list(candidates)
+        return list(self._candidate_authorizer(list(candidates), tenant_id, stage))
 
     def _can_call_llm(
         self,
@@ -619,6 +629,15 @@ class AgenticNodes:
             retrieval_profile=profile,
             stage="before_rerank",
         )
+        validated_in = self._authorize_candidates(validated_in, tenant_id, "before_rerank")
+        if len(validated_in) <= 1:
+            return _record_trace(
+                state,
+                node="conditional_rerank",
+                started=t0,
+                decision="skipped_after_authz",
+                details={"candidates": len(validated_in)},
+            )
         reranker = self.retriever.get_reranker()
         out = reranker.rerank(
             state["original_query"],
@@ -668,6 +687,7 @@ class AgenticNodes:
             retrieval_profile=profile,
             stage="evidence_grading",
         )
+        candidates = self._authorize_candidates(candidates, tenant_id, "evidence_grading")
         requirements = list(state.get("requirements") or [])
         if not requirements:
             requirements = [{"req_id": "R1", "text": state["original_query"], "is_original": True}]
@@ -860,6 +880,7 @@ class AgenticNodes:
             retrieval_profile=profile,
             stage="generation",
         )
+        evidence = self._authorize_candidates(evidence, tenant_id, "generation")
         gen_attempts = int(state.get("generation_attempts", 0)) + 1
         model_calls = int(state.get("model_calls", 0))
 
@@ -1038,84 +1059,104 @@ class AgenticNodes:
                     record["reason"] = f"Semantic grounding verification skipped ({budget_err})."
                     record["verdict_source"] = "llm_error"
                 else:
-                    model_calls += 1  # Count attempted calls even on failure!
-                    try:
-                        gen_ctx = list(state.get("generation_context_evidence") or [])
-                        context, _ = build_context_and_citations(
-                            gen_ctx, max_context_chars=self.config.max_context_chars
-                        )
-                        g_out, _ = invoke_structured_prompt(
-                            self.chat_model,
-                            GROUNDING_VALIDATION_PROMPT,
-                            {
-                                "query": state["original_query"],
-                                "subqueries": "; ".join(
-                                    r["text"] for r in (state.get("requirements") or [])
-                                ) or state["original_query"],
-                                "context": context,
-                                "draft_answer": draft,
-                            },
-                            GroundingValidationOutput,
-                            num_predict=320,
-                        )
-                        claim_checks, refs_valid = validate_claim_checks(
-                            g_out.claim_checks,
-                            available_labels,
-                            require_non_empty=True,
-                        )
-                        if not refs_valid:
-                            raise ValueError(
-                                "Verifier returned empty claim_checks, unsupported claim without citation, or unknown citation label."
-                            )
-                        any_claim_contradicted = any(c["contradiction"] for c in claim_checks)
-                        any_claim_unsupported = any(not c["supported"] for c in claim_checks)
-                        contradicted = bool(g_out.contradicted or any_claim_contradicted)
-                        unsupported = bool(g_out.unsupported_claims or any_claim_unsupported)
-
-                        passed = (
-                            g_out.supported
-                            and g_out.addresses_question
-                            and not unsupported
-                            and not contradicted
-                        )
-                        if passed:
-                            v_status = VerificationStatus.VERIFIED.value
-                            recovery = "none"
-                        elif contradicted:
-                            v_status = VerificationStatus.CONTRADICTED.value
-                            recovery = "regenerate"
-                        else:
-                            v_status = VerificationStatus.UNVERIFIED.value
-                            recovery = "regenerate"
-
-                        record = {
-                            "passed": passed,
-                            "citation_syntax_ok": True,
-                            "grounding_ok": passed,
-                            "verification_status": v_status,
-                            "addresses_question": g_out.addresses_question,
-                            "subquestions_covered": g_out.subquestions_covered and len(missing_subq) == 0,
-                            "unsupported_claims_detected": unsupported,
-                            "recovery_action": recovery,
-                            "claim_checks": claim_checks,
-                            "reason": g_out.reason or ("Claims verified against sources." if passed else "Grounding failed."),
-                            "verdict_source": "deterministic+llm",
-                        }
-                    except Exception as exc:
-                        # FAIL CLOSED on malformed output, timeout, truncation, or unknown refs!
+                    # Phase 7 M0: Revalidate generation context ACLs immediately before grounding verification!
+                    gen_ctx_check = list(state.get("generation_context_evidence") or [])
+                    authorized_gen_ctx = self._authorize_candidates(
+                        gen_ctx_check, state["tenant_id"], "verification"
+                    )
+                    if gen_ctx_check and len(authorized_gen_ctx) < len(gen_ctx_check):
                         record = {
                             "passed": False,
                             "citation_syntax_ok": True,
                             "grounding_ok": False,
-                            "verification_status": VerificationStatus.VERIFICATION_ERROR.value,
+                            "verification_status": VerificationStatus.UNVERIFIED.value,
                             "addresses_question": False,
                             "subquestions_covered": False,
                             "unsupported_claims_detected": False,
                             "recovery_action": "error",
                             "claim_checks": [],
-                            "reason": f"Grounding verification failed ({type(exc).__name__}: {exc}).",
-                            "verdict_source": "llm_error",
+                            "reason": "Evidence authorization revoked before grounding verification.",
+                            "verdict_source": "authz_revoked",
                         }
+                    else:
+                        model_calls += 1  # Count attempted calls even on failure!
+                        try:
+                            gen_ctx = authorized_gen_ctx
+                            context, _ = build_context_and_citations(
+                                gen_ctx, max_context_chars=self.config.max_context_chars
+                            )
+                            g_out, _ = invoke_structured_prompt(
+                                self.chat_model,
+                                GROUNDING_VALIDATION_PROMPT,
+                                {
+                                    "query": state["original_query"],
+                                    "subqueries": "; ".join(
+                                        r["text"] for r in (state.get("requirements") or [])
+                                    ) or state["original_query"],
+                                    "context": context,
+                                    "draft_answer": draft,
+                                },
+                                GroundingValidationOutput,
+                                num_predict=320,
+                            )
+                            claim_checks, refs_valid = validate_claim_checks(
+                                g_out.claim_checks,
+                                available_labels,
+                                require_non_empty=True,
+                            )
+                            if not refs_valid:
+                                raise ValueError(
+                                    "Verifier returned empty claim_checks, unsupported claim without citation, or unknown citation label."
+                                )
+                            any_claim_contradicted = any(c["contradiction"] for c in claim_checks)
+                            any_claim_unsupported = any(not c["supported"] for c in claim_checks)
+                            contradicted = bool(g_out.contradicted or any_claim_contradicted)
+                            unsupported = bool(g_out.unsupported_claims or any_claim_unsupported)
+
+                            passed = (
+                                g_out.supported
+                                and g_out.addresses_question
+                                and not unsupported
+                                and not contradicted
+                            )
+                            if passed:
+                                v_status = VerificationStatus.VERIFIED.value
+                                recovery = "none"
+                            elif contradicted:
+                                v_status = VerificationStatus.CONTRADICTED.value
+                                recovery = "regenerate"
+                            else:
+                                v_status = VerificationStatus.UNVERIFIED.value
+                                recovery = "regenerate"
+
+                            record = {
+                                "passed": passed,
+                                "citation_syntax_ok": True,
+                                "grounding_ok": passed,
+                                "verification_status": v_status,
+                                "addresses_question": g_out.addresses_question,
+                                "subquestions_covered": g_out.subquestions_covered and len(missing_subq) == 0,
+                                "unsupported_claims_detected": unsupported,
+                                "recovery_action": recovery,
+                                "claim_checks": claim_checks,
+                                "reason": g_out.reason or ("Claims verified against sources." if passed else "Grounding failed."),
+                                "verdict_source": "deterministic+llm",
+                            }
+                        except Exception as exc:
+                            # FAIL CLOSED on malformed output, timeout, truncation, or unknown refs!
+                            record = {
+                                "passed": False,
+                                "citation_syntax_ok": True,
+                                "grounding_ok": False,
+                                "verification_status": VerificationStatus.VERIFICATION_ERROR.value,
+                                "addresses_question": False,
+                                "subquestions_covered": False,
+                                "unsupported_claims_detected": False,
+                                "recovery_action": "error",
+                                "claim_checks": [],
+                                "reason": f"Grounding verification failed ({type(exc).__name__}: {exc}).",
+                                "verdict_source": "llm_error",
+                            }
 
         # Differentiated recovery routing
         recovery_route = "finalize"

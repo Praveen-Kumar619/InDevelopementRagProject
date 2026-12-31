@@ -551,10 +551,23 @@ class SecureAgenticRAGService:
             chat_model,
             self.config,
             checkpointer=checkpointer,
+            candidate_authorizer=self._authorize_candidates_mid_graph,
         )
         self._lock = threading.Lock()
         self._thread_owners: dict[str, tuple[str, str, str]] = {}
         self._thread_resources: dict[str, set[AuthorizedResource]] = {}
+
+    def _authorize_candidates_mid_graph(
+        self, candidates: list[SearchResult], tenant_id: str, _stage: str
+    ) -> list[SearchResult]:
+        """Revalidate exact `(document_id, document_version)` ACLs at every critical graph node."""
+        ctx = _ACTIVE_SECURITY_CONTEXT.get()
+        if ctx is None:
+            raise AuthorizationError("Missing SecurityContext during LangGraph authorization check.")
+        fresh = self.security_repo.refresh_security_context(ctx)
+        fresh.require_tenant_match(tenant_id)
+        allowed = self.security_repo.resolve_authorized_document_versions(fresh)
+        return [c for c in candidates if (c.document_id, int(c.document_version)) in allowed]
 
     def _verify_and_check_thread(
         self, ctx: SecurityContext, profile: str, thread_id: str
@@ -635,15 +648,20 @@ class SecureAgenticRAGService:
                 tenant_id=fresh_ctx.tenant_id,
                 retrieval_profile=profile,
                 thread_id=tid,
+                commit_history=False,
             )
         finally:
             _ACTIVE_SECURITY_CONTEXT.reset(token)
 
-        # Post-execution / pre-emission authorization check on EVERY cited resource version!
-        if res.citations:
+        # Post-execution / pre-emission authorization check on ALL influencing evidence
+        # (both generation context AND cited resources — not just citations!).
+        influencing_resources: set[AuthorizedResource] = {
+            (r.document_id, int(r.document_version)) for r in (res.generation_context_evidence or ())
+        } | {(c.document_id, int(c.document_version)) for c in (res.citations or ())}
+
+        if influencing_resources:
             allowed_after = self.security_repo.resolve_authorized_document_versions(fresh_ctx)
-            cited_resources = {(c.document_id, int(c.document_version)) for c in res.citations}
-            if not cited_resources.issubset(allowed_after):
+            if not influencing_resources.issubset(allowed_after):
                 self.security_repo.audit.record(
                     event_type="authz.emission_suppressed",
                     outcome="denied",
@@ -681,10 +699,19 @@ class SecureAgenticRAGService:
                     total_ms=res.total_ms,
                     node_timings_ms=res.node_timings_ms,
                     trace=res.trace,
-                    error="Cited document access was revoked before final emission.",
+                    error="Protected evidence access was revoked before final emission.",
                 )
             with self._lock:
-                self._thread_resources.setdefault(tid, set()).update(cited_resources)
+                self._thread_resources.setdefault(tid, set()).update(influencing_resources)
+
+        # Commit conversation history ONLY after final authorization succeeds!
+        self.agentic_service.commit_conversation_turn(
+            tenant_id=fresh_ctx.tenant_id,
+            retrieval_profile=profile,
+            thread_id=tid,
+            query=query,
+            answer=res.answer if not res.abstained else "",
+        )
 
         self.security_repo.audit.record(
             event_type="agentic_query.completed",

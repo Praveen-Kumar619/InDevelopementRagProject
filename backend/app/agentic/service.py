@@ -57,12 +57,17 @@ class AgenticRAGService:
         config: AgenticConfig | None = None,
         *,
         checkpointer: Any | None = None,
+        candidate_authorizer: Any | None = None,
     ) -> None:
         self.retriever = retriever
         self.chat_model = chat_model
         self.config = config or AgenticConfig()
         self.graph, self.checkpointer = build_agentic_rag_graph(
-            retriever, chat_model, self.config, checkpointer=checkpointer
+            retriever,
+            chat_model,
+            self.config,
+            checkpointer=checkpointer,
+            candidate_authorizer=candidate_authorizer,
         )
         self._lock = threading.Lock()
         self._thread_owners: dict[str, tuple[str, str]] = {}
@@ -90,6 +95,7 @@ class AgenticRAGService:
         tenant_id: str,
         retrieval_profile: str | None = None,
         thread_id: str | None = None,
+        commit_history: bool = True,
     ) -> AgenticRAGResult:
         """Execute one stateful Agentic RAG turn within a trusted tenant/profile scope."""
         if not isinstance(query, str) or not query.strip():
@@ -223,7 +229,7 @@ class AgenticRAGService:
                 ver_status = VerificationStatus.UNVERIFIED
 
             answer = str(final_state.get("final_answer") or "")
-            if self.config.max_history_turns > 0:
+            if commit_history and self.config.max_history_turns > 0:
                 with self._lock:
                     turns = list(self._conversations.get(ckpt_key, []))
                     turns.append({"role": "user", "content": query.strip()[:300]})
@@ -268,6 +274,26 @@ class AgenticRAGService:
                 cited_chunk_ids=tuple(final_state.get("cited_chunk_ids") or ()),
                 claim_checks=tuple(val.get("claim_checks") or ()),
             )
+
+    def commit_conversation_turn(
+        self,
+        *,
+        tenant_id: str,
+        retrieval_profile: str,
+        thread_id: str,
+        query: str,
+        answer: str,
+    ) -> None:
+        """Explicitly commit a conversation turn ONLY after final authorization succeeds."""
+        if self.config.max_history_turns <= 0:
+            return
+        ckpt_key = _checkpoint_key(tenant_id, retrieval_profile, thread_id)
+        with self._lock:
+            turns = list(self._conversations.get(ckpt_key, []))
+            turns.append({"role": "user", "content": query.strip()[:300]})
+            if answer:
+                turns.append({"role": "assistant", "content": answer[:300]})
+            self._conversations[ckpt_key] = turns[-self.config.max_history_turns :]
 
 
 def format_agentic_result(result: AgenticRAGResult, *, show_trace: bool = False) -> str:

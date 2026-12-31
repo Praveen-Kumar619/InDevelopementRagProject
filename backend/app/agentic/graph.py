@@ -35,10 +35,16 @@ def build_agentic_rag_graph(
     config: AgenticConfig | None = None,
     *,
     checkpointer: Any | None = None,
+    candidate_authorizer: Any | None = None,
 ) -> tuple[Any, Any | None]:
     """Compile the Phase 4.1 LangGraph `StateGraph` and return `(compiled_graph, checkpointer)`."""
     cfg = config or AgenticConfig()
-    nodes = AgenticNodes(retriever, chat_model, cfg)
+    nodes = AgenticNodes(
+        retriever,
+        chat_model,
+        cfg,
+        candidate_authorizer=candidate_authorizer,
+    )
 
     workflow = StateGraph(AgenticRAGState)
     workflow.add_node("analyze_query", nodes.analyze_query)

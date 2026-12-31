@@ -172,6 +172,13 @@
 - **Entra ID & CI Baseline:** Added JWKS key-rotation refresh-on-miss and optional `expected_scopes`/`expected_roles`; pointed `.github/workflows/ci-eval.yml` real-model gate to `docs/phase5_1_approved_baseline.json` (fails closed with exit code 2 until explicitly promoted).
 - **Phase 6.1 Verification:** `test_phase6_1_security.py` **5/5 PASSED** including independent restricted `LOGIN` role direct-table RLS checks, reranker/LLM spies, prompt-injection immunity, revocation/checkpoint sanitization, and live local Ollama secure LangGraph E2E demo. See `docs/PHASE6_1_CHECKPOINT.md`.
 
+## Completed Phase 7 (Production FastAPI Backend, React Frontend & End-to-End Application)
+- **Milestone 0 — Security Integration Gate:** Injected `candidate_authorizer` into LangGraph `AgenticNodes` (`conditional_rerank`, `grade_evidence`, `generate_answer`, pre-verification `validate_answer`); deferred conversation history commits until post-authorization (`commit_history=False` + `commit_conversation_turn()`); tracked ALL generation-context influencing resources; enforced strict `APP_DATABASE_URL` + `verify_restricted_runtime_connection()` on FastAPI startup and per-request connections.
+- **Migration `011_phase_7_conversations_and_jobs`:** Added `conversations`, `conversation_messages`, `message_citations`, `message_evidence_resources`, and `ingestion_jobs` with RLS and `rag_runtime` grants (verified on isolated schemas; ready for dev `public` apply).
+- **FastAPI Backend (`fastapi==0.170.9`, `uvicorn==0.58.0`, `python-multipart==0.0.37`):** Built `backend/app/main.py`, `core/{config,bootstrap}.py`, `api/{dependencies,schemas}.py`, and `/api/v1` routers for `auth`, `chat`, `conversations`, `documents`, `admin`, `evaluations`, `audit`, and `health`.
+- **React + TypeScript + Vite Frontend (`frontend/`):** Built React 19 + TS 5.8 + Vite 6.4 enterprise app with in-memory Bearer auth, workspace switcher, dark/light theme, safe JSX rendering, and 8 views (`LoginPage`, `ChatPage`, `ConversationsPage`, `DocumentsPage`, `EvaluationsPage`, `UsersPage`, `PermissionsPage`, `AuditPage`). `npm run typecheck` and `npm run build` passed (`0` vulnerabilities, `296.38 kB` bundle).
+- **Phase 7 Verification:** `test_phase7_api.py` **2/2 PASSED**. See `docs/PHASE7_CHECKPOINT.md`, `docs/API_REFERENCE.md`, and `docs/APPLICATION_SETUP.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 
