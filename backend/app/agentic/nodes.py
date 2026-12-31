@@ -190,19 +190,21 @@ class AgenticNodes:
         temperature: float,
         num_predict: int,
     ):
-        """Invoke Ollama client while tightening timeout to remaining wall-clock deadline."""
+        """Invoke Ollama client passing remaining deadline WITHOUT mutating shared client state."""
+        import inspect
+
         client = self.chat_model.client
         rem = _remaining_seconds(state, self.config)
         if rem <= 0.0:
             raise OllamaError("Wall-clock deadline reached before LLM call.")
-        orig_timeout = getattr(client, "timeout_seconds", None)
-        if isinstance(orig_timeout, (int, float)) and orig_timeout > rem:
-            client.timeout_seconds = max(0.1, rem)
-        try:
-            return client.chat(messages, temperature=temperature, num_predict=num_predict)
-        finally:
-            if isinstance(orig_timeout, (int, float)):
-                client.timeout_seconds = orig_timeout
+        kwargs: dict[str, Any] = {
+            "temperature": temperature,
+            "num_predict": num_predict,
+        }
+        sig = inspect.signature(client.chat)
+        if "timeout_seconds" in sig.parameters:
+            kwargs["timeout_seconds"] = max(0.1, rem)
+        return client.chat(messages, **kwargs)
 
     # 1. Query Analysis
     def analyze_query(self, state: AgenticRAGState) -> dict[str, Any]:
@@ -833,6 +835,25 @@ class AgenticNodes:
 
         tenant_id = state["tenant_id"]
         profile = state["retrieval_profile"]
+        # Phase 5 M1.6: Revalidate corpus revision immediately before generation.
+        store = getattr(self.retriever, "store", None)
+        prev_rev = state.get("corpus_revision")
+        if prev_rev is not None and store is not None and hasattr(store, "get_corpus_revision"):
+            latest_rev = int(
+                store.get_corpus_revision(tenant_id=tenant_id, retrieval_profile=profile)
+            )
+            if latest_rev != prev_rev:
+                u = {
+                    "generation_attempts": int(state.get("generation_attempts", 0)),
+                    "generation_context_evidence": [],
+                    "corpus_revision_conflict": True,
+                    "corpus_revision": latest_rev,
+                    "error": f"Corpus revision changed before generation ({prev_rev} -> {latest_rev}).",
+                    "workflow_status": WorkflowStatus.BUDGET_EXHAUSTED.value,
+                }
+                u.update(_record_trace(state, node="generate_answer", started=t0, decision="corpus_changed_pre_gen"))
+                return u
+
         evidence = validate_candidate_scope(
             state.get("relevant_evidence") or [],
             tenant_id=tenant_id,
@@ -1038,10 +1059,14 @@ class AgenticNodes:
                             num_predict=320,
                         )
                         claim_checks, refs_valid = validate_claim_checks(
-                            g_out.claim_checks, available_labels
+                            g_out.claim_checks,
+                            available_labels,
+                            require_non_empty=True,
                         )
                         if not refs_valid:
-                            raise ValueError("Verifier referenced unknown citation label.")
+                            raise ValueError(
+                                "Verifier returned empty claim_checks, unsupported claim without citation, or unknown citation label."
+                            )
                         any_claim_contradicted = any(c["contradiction"] for c in claim_checks)
                         any_claim_unsupported = any(not c["supported"] for c in claim_checks)
                         contradicted = bool(g_out.contradicted or any_claim_contradicted)
@@ -1159,7 +1184,11 @@ class AgenticNodes:
             citations = []
             cited_ids = []
         elif val.get("passed") and draft:
-            if sufficiency == "partially_sufficient" or state.get("missing_subqueries"):
+            if (
+                sufficiency == "partially_sufficient"
+                or bool(state.get("missing_subqueries"))
+                or not bool(val.get("subquestions_covered", True))
+            ):
                 final_status = WorkflowStatus.PARTIAL_ANSWER.value
             else:
                 final_status = WorkflowStatus.ANSWERED.value

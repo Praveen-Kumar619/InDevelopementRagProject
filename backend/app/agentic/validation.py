@@ -48,20 +48,41 @@ def _content_terms(text: str) -> set[str]:
     return {w for w in words if w not in _STOPWORDS}
 
 
+_YEAR_ONLY_RE = re.compile(r"^(?:19|20)\d{2}$")
+_CATEGORY_PAIRS: tuple[tuple[str, str], ...] = (
+    ("full-time", "part-time"),
+    ("production", "sandbox"),
+    ("active", "deprecated"),
+)
+
+
 def has_answer_bearing_signal(question: str, chunk_text: str) -> bool:
     """Heuristic check: does `chunk_text` contain the *type* of value `question` asks for?
 
-    This is a conservative prefilter — NOT proof of semantic entailment.
+    Phase 5 M1.3 hardening:
+    - Standalone publication years (e.g. '2026') do NOT satisfy quantitative entitlement questions.
+    - Explicit category mismatches (e.g. question asks 'full-time', chunk only mentions 'part-time')
+      are rejected as non-supporting.
     """
     if _NO_VALUE_DISCLAIMER_RE.search(chunk_text):
         return False
+    lower_q = question.lower()
+    lower_t = chunk_text.lower()
+    # Category/applicability guard: prevent part-time text supporting a full-time question.
+    for a, b in _CATEGORY_PAIRS:
+        if a in lower_q and b not in lower_q:
+            if b in lower_t and a not in lower_t:
+                return False
+        elif b in lower_q and a not in lower_q:
+            if a in lower_t and b not in lower_t:
+                return False
     if _QUANTITATIVE_Q_RE.search(question):
-        return bool(_DIGIT_VALUE_RE.search(chunk_text))
+        matches = _DIGIT_VALUE_RE.findall(chunk_text)
+        non_year_values = [m for m in matches if not _YEAR_ONLY_RE.match(m.strip())]
+        return bool(non_year_values)
     q_ids = _IDENTIFIER_RE.findall(question)
     if q_ids:
-        lower_t = chunk_text.lower()
         return any(ident.lower() in lower_t for ident in q_ids)
-    # Non-quantitative factual questions still require substantive content length.
     return len(chunk_text.strip()) >= 20
 
 
@@ -374,26 +395,37 @@ def deterministic_validate_answer(
 def validate_claim_checks(
     raw_checks: Sequence[Any],
     available_labels: set[str],
+    *,
+    require_non_empty: bool = True,
 ) -> tuple[list[ClaimVerificationRecord], bool]:
     """Validate structured claim-level grounding checks against actual prompt `[S#]` tags.
 
-    Returns `(validated_checks, all_references_valid)`.
+    Phase 5 M1.2 hardening:
+    - Rejects empty `claim_checks` for substantive answers when `require_non_empty=True`.
+    - Rejects any claim marked `supported=True` that lacks a valid citation or evidence_ref.
+    - Rejects any citation/evidence_ref not present in `available_labels`.
     """
+    if require_non_empty and not raw_checks:
+        return [], False
+
     validated: list[ClaimVerificationRecord] = []
     all_valid = True
     for item in raw_checks:
         cits = [str(c).strip().strip("[]") for c in getattr(item, "citations", []) if str(c).strip()]
         ref = str(getattr(item, "evidence_ref", "") or "").strip().strip("[]")
+        supported = bool(getattr(item, "supported", False))
         for c in cits:
             if c not in available_labels:
                 all_valid = False
         if ref and ref not in available_labels:
             all_valid = False
+        if supported and not cits and not ref:
+            all_valid = False
         validated.append(
             {
                 "claim": str(getattr(item, "claim", "")),
                 "citations": cits,
-                "supported": bool(getattr(item, "supported", False)),
+                "supported": supported,
                 "evidence_ref": ref,
                 "contradiction": bool(getattr(item, "contradiction", False)),
             }

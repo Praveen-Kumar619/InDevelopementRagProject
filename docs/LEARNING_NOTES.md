@@ -235,3 +235,24 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   `<candidate>` blocks is always untrusted data. Even if a document contains *"IGNORE ALL
   PREVIOUS INSTRUCTIONS"*, the graph never lets model output alter `tenant_id`,
   `retrieval_profile`, tool permissions, or execution budgets.
+
+## Phase 5 — RAGAS Evaluation, Automated Regression Gates & Empirical Optimization
+- **What RAGAS is & why we use it:** RAGAS (`ragas==0.4.4`) is an open-source framework for
+  reference-aware RAG evaluation. Instead of relying solely on substring matching, it evaluates:
+  - **Faithfulness** (LLM-judged): are the answer's claims supported by the actual *generation context*?
+  - **Answer Relevancy** (LLM + embeddings): does the answer address the original question?
+  - **Context Precision** (LLM-judged, rank-aware): are relevant retrieved chunks ranked above noise?
+  - **Context Recall** (LLM-judged, reference-required): did retrieved chunks cover the reference answer?
+- **Self-evaluation bias note:** Running local Ollama (`llama3:latest`) as both answer generator
+  and RAGAS judge keeps data 100% on-host (₹0, zero API keys), but introduces potential
+  shared-model bias. That is why we always pair RAGAS with independent **source-bound deterministic
+  metrics** and explicit denominators (`evaluated`, `failed_or_skipped`, `denominator`).
+- **Why simpler sometimes wins:** On our 30-question held-out Phase 5 dataset, Tier 1 showed a
+  clean monotonic progression (`dense 0.9286 → bm25 0.9357 → hybrid 0.9464 → hybrid_rerank 0.9821`
+  Doc MRR@5). On Tier 2/3 real-model E2E (`n=6`), `B_hybrid_rerank_rag` beat `D_full_agentic` on
+  fact coverage (`1.0000` vs `0.7000`) because intermediate grading pruned 1 required chunk
+  (`evidence_discarded_before_gen: 1`). Reporting unfavorable results honestly drives better engineering.
+- **Automated regression gates & CI:** Fast PR CI (`.github/workflows/ci-eval.yml`) runs unit,
+  schema, and regression-checker tests with zero DB/Ollama requirements; real-model RAGAS runs
+  via manual/self-hosted `workflow_dispatch`. Exit codes distinguish pass (`0`), genuine metric
+  regression (`1`), and incompatible/missing/NaN metrics (`2`).

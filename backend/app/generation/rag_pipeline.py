@@ -80,6 +80,7 @@ class RAGAnswer:
     validation_reason: str | None = None
     error: str | None = None
     retrieval_diagnostics: object | None = None
+    generation_context: tuple[SearchResult, ...] = ()
 
 
 def _validate_retrieved_tenants(
@@ -148,6 +149,8 @@ def answer_from_results(
     context, available_citations = build_context_and_citations(
         results, max_context_chars=max_context_chars
     )
+    included_ids = {c.chunk_id for c in available_citations}
+    gen_ctx = tuple(r for r in results if r.chunk_id in included_ids)
     if not available_citations:
         return RAGAnswer(
             query=clean_query,
@@ -160,6 +163,7 @@ def answer_from_results(
             model=llm_client.model,
             retrieval_ms=retrieval_ms,
             generation_ms=0.0,
+            generation_context=(),
         )
 
     messages = build_messages(clean_query, context)
@@ -318,6 +322,7 @@ def answer_from_results(
         generation_ms=response.total_duration_ms,
         prompt_tokens=response.prompt_eval_count,
         output_tokens=response.eval_count,
+        generation_context=gen_ctx,
     )
 
 

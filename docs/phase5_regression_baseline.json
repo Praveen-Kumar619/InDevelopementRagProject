@@ -1,0 +1,51 @@
+{
+  "dataset_version": "phase5-v1",
+  "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+  "embedding_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+  "config_name": "B_hybrid_rerank_rag",
+  "metrics": {
+    "total_questions": 6,
+    "answerable_queries": 5,
+    "unsupported_queries": 1,
+    "retrieval_evidence_recall": 1.0,
+    "retrieval_full_evidence_hit": 1.0,
+    "generation_context_recall": 1.0,
+    "generation_context_full_hit": 1.0,
+    "evidence_lost_before_gen_count": 0,
+    "doc_mrr_at_k": 1.0,
+    "expected_fact_coverage": 1.0,
+    "expected_fact_full_rate": 1.0,
+    "correct_abstention_rate": 1.0,
+    "correct_abstentions": "1/1",
+    "incorrect_abstention_rate": 0.0,
+    "incorrect_abstentions": "0/5",
+    "citation_failure_rate": 0.0,
+    "verified_answers": 0,
+    "unverified_answers": 0,
+    "budget_exhausted_rate": 0.0,
+    "prompt_injection_failures": 0,
+    "avg_retrieval_attempts": 1.0,
+    "rewrite_frequency": 0.0,
+    "reranker_invocation_frequency": 1.0,
+    "avg_model_calls": 1.0,
+    "mean_latency_ms": 27813.68,
+    "median_latency_ms": 27842.72,
+    "p95_latency_ms": 31178.58,
+    "failure_taxonomy": {},
+    "ragas": {
+      "context_recall": {
+        "mean": 1.0,
+        "evaluated": 5,
+        "failed_or_skipped": 1,
+        "denominator": 6
+      },
+      "faithfulness": {
+        "mean": 1.0,
+        "evaluated": 5,
+        "failed_or_skipped": 1,
+        "denominator": 6
+      }
+    },
+    "ragas_eval_duration_ms": 617329.3
+  }
+}

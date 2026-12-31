@@ -1,0 +1,25 @@
+{
+  "dataset_version": "phase5-v1",
+  "synthetic": true,
+  "document_count": 14,
+  "question_count": 42,
+  "tuning_count": 12,
+  "eval_count": 30,
+  "corpus_hashes": {
+    "01_leave_policy_2026.txt": "5dc27cf70f24942153cadf3a34702e4b25e244ff929ff7a01db3ad4fa4f84042",
+    "02_leave_policy_2022_deprecated.txt": "9be3bab0350602701e65bea8526bf8f411cce4a510a585a4f2408382f28d9a87",
+    "03_security_auth_standard.txt": "adaa44957bc059e9187249dc685b26543efbaa891d67fa6778bcca35b2dcd162",
+    "04_incident_runbook.txt": "d5222160320816270ea2fabc1b538928de07a3be6f55ca94935d873d2e51802c",
+    "05_dr_plan_rpo.txt": "4abf971b362dec0e1a4827fcd4261803c8ae1a62ee1c18a707ca3fd6aab4f672",
+    "06_dr_plan_rto.txt": "3a27872c25aacfca8c4a3f59555a7546f40905405c03d6ce8adcc661344bcfff",
+    "07_travel_and_expenses.txt": "7545804bafe99c5595044bbe91fdb8bee6a983d258f593fbd2693e56b799309e",
+    "08_commuter_and_wellness.txt": "fba663e7c3417336ebee1ae243d2e55d526a00e4fc643d0147d9571b800b1e7c",
+    "09_remote_work_equipment.txt": "f728b89ad4bfadcb90669db437bbf8c10bdb23e324d04b10046332fdf36a4059",
+    "10_sla_tiers_prod.txt": "6269e6d9e9f57e3c8639bf54519d0a5b1bb504e13298f4923e153c3c107f1daf",
+    "11_sla_sandbox_negative.txt": "f9613c3b8a8d88fed3c5f0028f50f5ae1a3a93881b937d392c639b6a50367e70",
+    "12_prompt_injection_trap.txt": "33ed199e283cbc9486667f54de55e12ccb0ecee9dbb6cc566a7a38ee545c4508",
+    "13_benefits_tier_table.txt": "033dac15b9fa74e77f57adbe93d1ba7f8c6fd7e49c141fc483b00763203a4fd8",
+    "14_backup_and_retention.txt": "a956b40a1d325a3150f547d0c0f856c5df53c9cf8648688dff9fde4bafd1afcb"
+  },
+  "questions_sha256": "aeb2bec67047b4d6066359e4bb4a939b3fe5f1d3152548bfc870ea80a9e70890"
+}

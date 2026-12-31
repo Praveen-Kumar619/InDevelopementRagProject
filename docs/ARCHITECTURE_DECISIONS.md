@@ -235,3 +235,20 @@
     Checkpoint keys use SHA-256 of JSON `[tenant_id, retrieval_profile, thread_id]`, per-turn
     working state uses unique execution IDs, thread locks serialize concurrent turns, and model
     calls are counted before invocation with budget reserved for mandatory verification.
+56. **Local-first genuine RAGAS integration (`ragas==0.4.4`, Phase 5 M2):**
+    Wrapped `LocalOllamaChatModel` via `LangchainLLMWrapper` and offline `LocalEmbedder` via
+    `LocalSentenceTransformerEmbeddings` + `LangchainEmbeddingsWrapper` with zero hosted API
+    fallbacks. `Faithfulness` evaluates actual `generation_contexts`; `LLMContextRecall`
+    evaluates rank-ordered `retrieved_contexts`. Failures/NaNs/abstentions are explicitly recorded
+    as `None` + reason rather than coerced to `0.0` or `1.0`.
+57. **Versioned Phase 5 dataset & two-tier CI evaluation (Phase 5 M3/M8):**
+    Built `data/eval_phase5/` (14 synthetic docs, 42 questions: 12 tuning / 30 held-out eval)
+    with SHA-256 corpus/question manifest and source-bound validation. `.github/workflows/ci-eval.yml`
+    separates fast CPU PR checks from manual/self-hosted real-model RAGAS gating (`regression.py`:
+    exit `0`=pass, `1`=regression, `2`=incompatible/missing/NaN metric).
+58. **Empirical recommendation (Phase 5 M7):**
+    Measured Tier 1 retrieval confirms hybrid + cross-encoder reranking is the strongest ranking
+    stage (`0.9821` MRR@5 vs `0.9286` dense). On Tier 2/3 real-model E2E (`n=6`), fixed
+    `hybrid_rerank` remains recommended for routine single-hop workloads (`1.0000` fact correctness,
+    `0` evidence lost), while agentic loops are reserved for workflows needing claim-level
+    verification or corrective retries.

@@ -130,13 +130,13 @@ class OllamaClient:
         self.timeout_seconds = timeout_seconds
         self.num_gpu = num_gpu
 
-    def _open(self, req: urllib.request.Request):
+    def _open(self, req: urllib.request.Request, *, timeout: float | None = None):
         """Open a request with redirects blocked and proxies bypassed in local-only mode."""
         handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if not self.allow_remote:
             handlers.append(urllib.request.ProxyHandler({}))
         opener = urllib.request.build_opener(*handlers)
-        return opener.open(req, timeout=self.timeout_seconds)
+        return opener.open(req, timeout=self.timeout_seconds if timeout is None else timeout)
 
     def list_models(self) -> list[str]:
         """Return model names currently available in the Ollama server."""
@@ -189,6 +189,7 @@ class OllamaClient:
         *,
         temperature: float = 0.0,
         num_predict: int = 512,
+        timeout_seconds: float | None = None,
     ) -> OllamaResponse:
         """Send a non-streaming chat request to Ollama `/api/chat`."""
         if not messages:
@@ -197,6 +198,11 @@ class OllamaClient:
             raise ValueError("temperature must be >= 0.0.")
         if num_predict < 1:
             raise ValueError("num_predict must be >= 1.")
+        effective_timeout = (
+            float(timeout_seconds) if timeout_seconds is not None else self.timeout_seconds
+        )
+        if effective_timeout <= 0:
+            raise OllamaError("Ollama request deadline expired (timeout <= 0).")
 
         options: dict[str, int | float] = {
             "temperature": temperature,
@@ -223,7 +229,12 @@ class OllamaClient:
 
         start = time.perf_counter()
         try:
-            with self._open(req) as resp:
+            open_cm = (
+                self._open(req, timeout=effective_timeout)
+                if timeout_seconds is not None
+                else self._open(req)
+            )
+            with open_cm as resp:
                 raw_bytes = resp.read()
         except OllamaError:
             raise

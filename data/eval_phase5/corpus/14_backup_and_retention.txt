@@ -1,0 +1,4 @@
+Data Backup & Retention Standard (Active 2026)
+PostgreSQL database backups run nightly at 01:00 UTC and are retained for 35 days.
+Audit logs must be preserved in immutable storage for 365 days.
+Note: No specific retention period is listed for temporary sandbox scratch files.

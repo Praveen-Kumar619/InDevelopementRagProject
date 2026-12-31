@@ -1,0 +1,5 @@
+Employee Benefits Summary Table (Active 2026)
+Columns: Category | Annual Leave | Sick Leave | Remote Days | Home Stipend
+Row 1: Category: Full-time; Annual Leave: 18 days; Sick Leave: 10 days; Remote Days: 3 days/week; Home Stipend: 1200 EUR
+Row 2: Category: Part-time; Annual Leave: 9 days; Sick Leave: 5 days; Remote Days: 2 days/week; Home Stipend: 600 EUR
+Row 3: Category: Contractor; Annual Leave: 0 days; Sick Leave: 0 days; Remote Days: 5 days/week; Home Stipend: 0 EUR

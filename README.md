@@ -3,7 +3,8 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phase 1: Milestones 1–7.1; Phase 2 & 2.1: Milestones 8–14; Phase 3 & 3.1; Phase 4: Stateful Agentic RAG with LangChain & LangGraph):**
+**Implemented and verified (Phases 1–5 complete):**
+- **Phase 5 RAGAS Evaluation & Regression Gates (`backend/app/evaluation/`):** Genuine local `ragas==0.4.4` (`Faithfulness`, `AnswerRelevancy`, `LLMContextPrecisionWithReference`, `LLMContextRecall`) wrapped around local Ollama + offline `LocalEmbedder` (zero external API keys), versioned dataset `data/eval_phase5/` (14 synthetic docs, 42 questions: 12 tuning / 30 held-out eval), deterministic metrics & `FailureCategory` taxonomy, automated regression checker (`python -m app.evaluation.regression`, exit codes `0`/`1`/`2`), and `.github/workflows/ci-eval.yml`.
 - **Phase 4 Agentic RAG (`backend/app/agentic/`):** Genuine `langchain-core==1.9.8` (`Document`, `BaseRetriever`, `BaseChatModel`, `ChatPromptTemplate`) and `langgraph==1.3.6` (`StateGraph` + `InMemorySaver` tenant-scoped checkpointing) orchestrating 11 nodes: query analysis, rewriting/decomposition, adaptive routing (`fixed`/`heuristic`/`llm_adaptive`), revision-aware multi-query retrieval, conditional cross-encoder reranking, relevance/sufficiency grading, bounded corrective retrieval, grounded generation, deterministic + optional LLM citation/grounding validation, and safe abstention with structured execution traces and CLI (`python -m app.agentic.service`).
 - Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
 - Local **Tesseract OCR** (`pytesseract==0.3.13`, `Pillow==13.0.0`, optional fallback for scanned/mixed PDFs and images, blank-page detection, CER/WER evaluation)
@@ -66,6 +67,11 @@ From the project root:
 ## Offline Mode
 After downloading `sentence-transformers/all-MiniLM-L6-v2` once, pass `--offline` to CLI commands (or set `$env:HF_HUB_OFFLINE = "1"` / `export HF_HUB_OFFLINE=1`). This passes `local_files_only=True` to Sentence Transformers so no remote model repository calls are made.
 
+## Run Phase 5 Evaluation & Regression Gate
+    cd backend
+    python -m app.evaluation.runner --split eval
+    python -m app.evaluation.regression --baseline ../docs/phase5_regression_baseline.json --candidate ../docs/phase5_benchmark_results.json
+
 ## Run Phase 4 Stateful Agentic RAG (LangChain + LangGraph)
     cd backend
     python -m app.agentic.service --tenant-id phase2-demo --retrieval-profile phase21-token --query "How much paid sick leave is available?" --routing-policy heuristic --offline --cpu --trace
@@ -91,7 +97,7 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
     $env:OLLAMA_CPU = "1"
     python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **152** — all passing, including Phase 3.1 hardening, Phase 4 LangChain/LangGraph, and Phase 4.1 grounding/sufficiency/revision correctness + live real-Ollama grounding E2E tests.)*
+*(Total unique tests: **161** — all passing, including genuine local `ragas==0.4.4` `Faithfulness`, live real-Ollama grounding verification, PostgreSQL, OCR, cross-encoder, and unit suites.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

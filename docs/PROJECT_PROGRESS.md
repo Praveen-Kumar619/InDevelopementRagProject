@@ -137,8 +137,19 @@
   - `D_full_agentic`: Ret Hit `1.0000`, Gen-Ctx Hit `0.8571`, Fact Correctness `0.8571`, Abstentions `1/1` (`0/7` incorrect), Verified `6`, Attack `0`, Mean `86.65 s` (`2.75` calls).
 - **Phase 4.1 Test Suite (152 unique tests, all passing):** `152 passed in 216.32s` (`0` failed, `0` skipped), including `test_live_e2e_phase4_1_with_real_llm_grounding_enabled`.
 
+## Completed Phase 5 (RAGAS Evaluation, Automated Regression Testing & Empirical Optimization)
+- **Milestone 1 — Targeted Phase 4.1 fixes:** Enforced `PARTIAL_ANSWER` when `subquestions_covered=False`, rejected empty/uncited `claim_checks`, rejected standalone years and category mismatches in `has_answer_bearing_signal()`, exposed `RAGAnswer.generation_context`, added thread-safe per-call `timeout_seconds` on `OllamaClient.chat()`, and revalidated `corpus_revision` before generation.
+- **Milestone 2 — Genuine RAGAS (`ragas==0.4.4`):** Added `backend/app/evaluation/ragas_evaluator.py` wrapping local `LocalOllamaChatModel` + offline `LocalEmbedder` with zero hosted API fallbacks.
+- **Milestones 3–5 — Versioned dataset, runner & failure taxonomy:** Built `data/eval_phase5/` (14 synthetic docs, 42 questions: 12 tuning / 30 held-out eval, SHA-256 manifest), `backend/app/evaluation/{config,dataset,records,deterministic_metrics,runner,regression}.py`, and structured `FailureCategory` tracking.
+- **Milestones 6–7 — Tier 1 retrieval (30 eval) + Tier 2/3 real Ollama & local RAGAS (`n=6`):**
+  - Tier 1 (`28` answerable): `dense` MRR@5=`0.9286` (`18.20 ms`) → `bm25` `0.9357` (`3.60 ms`) → `hybrid` `0.9464` (`23.04 ms`) → `hybrid_rerank` **`0.9821`** (`270.32 ms`); all modes `1.0000` recall@5.
+  - Tier 2/3 `B_hybrid_rerank_rag`: Fact=`1.0000`, Abst=`1/1` (`0/5` incorrect), RAGAS `faithfulness=1.0000` (5/6), `context_recall=1.0000` (5/6), mean `27.81 s`.
+  - Tier 2/3 `D_full_agentic`: Fact=`0.7000` (`0.6000` full), Gen-Ctx Hit=`0.8000` (`1` lost before gen), Abst=`1/1` (`1/5` incorrect), Verified=`4`, RAGAS `faithfulness=1.0000` (4/6), `context_recall=1.0000` (4/6), mean `28.11 s`.
+- **Milestone 8 — Regression gates & CI:** Saved `docs/phase5_regression_baseline.json` + `.github/workflows/ci-eval.yml` (fast PR unit/schema checks + self-hosted manual real-model RAGAS gate).
+- **Phase 5 Test Suite (161 unique tests, all passing):** full run `160 passed, 1 failed` (mock `_open` kwarg compat fix in `ollama_client.py`) + re-run `1 passed in 0.92s`; includes live local `ragas==0.4.4` `Faithfulness` test.
+
 ## Planned (not yet implemented)
-- Phase 5+: RAGAS automated evaluation, expanded multi-document eval, enterprise auth/RBAC/PostgreSQL RLS, FastAPI, React UI, Azure/CI.
+- Phase 6+: Enterprise authentication (Entra ID), RBAC, document ACLs, PostgreSQL Row-Level Security, FastAPI production API, React UI, Azure/Kubernetes, 5,000+ doc ANN scaling.
 
 ## Known limitations
 - Tenant scoping and checkpoint ownership are application-enforced (not full auth, RBAC, document ACLs, or PostgreSQL RLS — Phase 6).
