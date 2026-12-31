@@ -148,6 +148,16 @@
 - **Milestone 8 — Regression gates & CI:** Saved `docs/phase5_regression_baseline.json` + `.github/workflows/ci-eval.yml` (fast PR unit/schema checks + self-hosted manual real-model RAGAS gate).
 - **Phase 5 Test Suite (161 unique tests, all passing):** full run `160 passed, 1 failed` (mock `_open` kwarg compat fix in `ollama_client.py`) + re-run `1 passed in 0.92s`; includes live local `ragas==0.4.4` `Faithfulness` test.
 
+## Completed Phase 5.1 (Evaluation Hardening, RAGAS Corrections & CI/CD Regression Validation)
+- **Milestones 1–2 — Regression checker & baseline integrity:** Normalized both `phase5.1-v1` and legacy Phase 5 `tier2_3_e2e_ragas` artifacts in `regression.py` (`--config`, `--report-out`, exit codes `0`/`1`/`2`), added RAGAS `coverage_rate` gating, identity comparability checks, hardware-aware latency handling, and explicit atomic promotion CLI (`backend/app/evaluation/baseline.py`). Verified `PASS (exit=0)` against real Phase 5 artifacts.
+- **Milestones 3–5 — 4-metric RAGAS, denominators & context accounting:** Enabled all 4 configurable genuine metrics (`faithfulness`, `answer_relevancy`, `context_precision`, `context_recall`), decoupled retrieval metrics from generation abstentions, preserved valid `0.0` scores, and distinguished `generation_context=None` vs `()`.
+- **Milestones 6–8 — Atomic resumability, CI & failure analysis:** Implemented SHA-256 fingerprinted atomic checkpoints (`--resume`, `--output-dir`, `--retry-failed`), updated `.github/workflows/ci-eval.yml` to generate fresh candidates on trusted `workflow_dispatch`, and fixed `e08` plural mismatch via `_light_stem()` in `validation.py`.
+- **Live 4-metric RAGAS smoke benchmark (`docs/phase5_1_candidate/benchmark_results.json`, `e01,e17,e28`, `llama3:latest`):**
+  - `faithfulness`: **`1.0000`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
+  - `answer_relevancy`: **`0.7758`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
+  - `context_precision`: **`1.0000`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
+  - `context_recall`: **`1.0000`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
+
 ## Planned (not yet implemented)
 - Phase 6+: Enterprise authentication (Entra ID), RBAC, document ACLs, PostgreSQL Row-Level Security, FastAPI production API, React UI, Azure/Kubernetes, 5,000+ doc ANN scaling.
 

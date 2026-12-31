@@ -13,27 +13,62 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - name: Install lightweight dependencies
+      - name: Install dependencies (CPU-only PyTorch)
         run: |
           python -m pip install --upgrade pip
           python -m pip install torch==2.16.0+cpu --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r backend/requirements.txt
-      - name: Run unit & evaluation schema tests (no DB/Ollama/paid APIs)
+      - name: Syntax compile check
+        run: python -m compileall -q backend/app backend/tests
+      - name: Run unit, schema, checkpoint, and regression tests (no DB/Ollama/paid APIs)
         env:
           PYTHONPATH: backend
         run: |
           pytest backend/tests -v -m "not integration and not postgres and not ollama and not ocr and not reranker"
+      - name: Validate real-format Phase 5 regression CLI compatibility
+        env:
+          PYTHONPATH: backend
+        run: |
+          python -m app.evaluation.regression \
+            --baseline docs/phase5_regression_baseline.json \
+            --candidate docs/phase5_benchmark_results.json \
+            --config B_hybrid_rerank_rag \
+            --require-ragas faithfulness context_recall
 
-  real-model-evaluation:
+  real-model-regression:
+    # Restricted to manual trusted dispatch so untrusted PR code never runs on self-hosted runners.
     if: github.event_name == 'workflow_dispatch'
     runs-on: self-hosted
     steps:
       - uses: actions/checkout@v4
-      - name: Run full regression suite & Phase 5 RAGAS gate (self-hosted local Ollama + PG)
+      - name: Run full regression suite
+        env:
+          PYTHONPATH: backend
+          OLLAMA_CPU: "1"
+        run: pytest backend/tests -v
+      - name: Generate FRESH candidate evaluation into isolated directory
         env:
           PYTHONPATH: backend
           OLLAMA_CPU: "1"
         run: |
-          pytest backend/tests -v
-          python -m app.evaluation.regression --baseline docs/phase5_regression_baseline.json --candidate docs/phase5_benchmark_results.json
-
+          python -m app.evaluation.runner \
+            --configs B_hybrid_rerank_rag \
+            --metrics faithfulness answer_relevancy context_precision context_recall \
+            --output-dir artifacts/candidate_eval \
+            --resume
+      - name: Gate candidate against approved baseline
+        env:
+          PYTHONPATH: backend
+        run: |
+          python -m app.evaluation.regression \
+            --baseline docs/phase5_regression_baseline.json \
+            --candidate artifacts/candidate_eval/benchmark_results.json \
+            --config B_hybrid_rerank_rag \
+            --require-ragas faithfulness context_recall \
+            --report-out artifacts/candidate_eval/regression_report.json
+      - name: Upload evaluation & regression artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase5-1-real-model-eval
+          path: artifacts/candidate_eval/

@@ -80,7 +80,8 @@ class RAGAnswer:
     validation_reason: str | None = None
     error: str | None = None
     retrieval_diagnostics: object | None = None
-    generation_context: tuple[SearchResult, ...] = ()
+    # `None` means legacy caller did not supply context metadata; `()` means explicitly empty.
+    generation_context: tuple[SearchResult, ...] | None = None
 
 
 def _validate_retrieved_tenants(

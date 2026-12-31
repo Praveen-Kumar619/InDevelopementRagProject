@@ -256,3 +256,18 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
   schema, and regression-checker tests with zero DB/Ollama requirements; real-model RAGAS runs
   via manual/self-hosted `workflow_dispatch`. Exit codes distinguish pass (`0`), genuine metric
   regression (`1`), and incompatible/missing/NaN metrics (`2`).
+
+## Phase 5.1 — Evaluation Hardening & Metric Integrity
+- **Why metric-specific denominators matter:** Coupling retrieval metrics (`context_precision`,
+  `context_recall`) to generation abstention hides whether retrieval succeeded or failed.
+  Decoupling them ensures answerable questions are always graded on retrieval quality, while
+  `faithfulness` and `answer_relevancy` only apply to substantive non-abstained answers.
+- **Why coverage must be gated alongside mean scores:** A system that answers only 1 easy
+  question out of 10 and scores `1.0` faithfulness looks "perfect" on mean score alone.
+  Gating `coverage_rate` alongside `mean` catches silent shrinkage in evaluated coverage.
+- **Artifact normalization & explicit baseline promotion:** Ordinary evaluation runs write to
+  isolated candidate directories (`docs/phase5_1_candidate/`). Promoting a candidate to an
+  approved baseline requires an explicit atomic command (`python -m app.evaluation.baseline`).
+- **Distinguishing `None` vs. `()` for generation context:** In Python, `if ans.generation_context`
+  treats an explicitly empty tuple `()` the same as `None` (missing metadata). Using
+  `is not None` ensures an empty context stays empty instead of silently copying `retrieved`.

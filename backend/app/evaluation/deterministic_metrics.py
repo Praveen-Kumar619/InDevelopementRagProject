@@ -1,7 +1,8 @@
-"""Deterministic retrieval, answer, agentic, and failure-taxonomy metrics (Phase 5)."""
+"""Deterministic retrieval, answer, agentic, and failure-taxonomy metrics (Phase 5.1)."""
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Sequence
 from typing import Any
@@ -45,10 +46,14 @@ def score_record_deterministic(record: EvaluationRecord) -> dict[str, Any]:
                 break
 
     ret_recall = ret_matched / len(reqs) if reqs else 0.0
-    gen_recall = gen_matched / len(reqs) if reqs else 0.0
+    gen_recall = (
+        gen_matched / len(reqs)
+        if reqs and record.generation_context_provided
+        else 0.0
+    )
     claim_cov = claim_hits / len(record.expected_claims) if record.expected_claims else 0.0
     ret_full = bool(reqs) and ret_matched == len(reqs)
-    gen_full = bool(reqs) and gen_matched == len(reqs)
+    gen_full = bool(reqs) and record.generation_context_provided and gen_matched == len(reqs)
     claim_full = bool(record.expected_claims) and claim_hits == len(record.expected_claims)
 
     failures: list[str] = []
@@ -67,7 +72,7 @@ def score_record_deterministic(record: EvaluationRecord) -> dict[str, Any]:
                 if ret_matched == 0
                 else FailureCategory.MISSING_SOURCE_COVERAGE.value
             )
-        elif not gen_full:
+        elif record.generation_context_provided and not gen_full:
             failures.append(FailureCategory.EVIDENCE_DISCARDED_BEFORE_GEN.value)
 
         if record.abstained:
@@ -98,8 +103,60 @@ def score_record_deterministic(record: EvaluationRecord) -> dict[str, Any]:
         "doc_mrr": doc_mrr,
         "claim_coverage": claim_cov,
         "claim_full": claim_full,
-        "evidence_lost_before_gen": ret_full and not gen_full,
+        "evidence_lost_before_gen": ret_full and record.generation_context_provided and not gen_full,
         "failures": failures,
+    }
+
+
+def _aggregate_ragas_metric(records: Sequence[EvaluationRecord], metric_name: str) -> dict[str, Any]:
+    total = len(records)
+    evaluated_vals: list[float] = []
+    inapplicable_count = 0
+    error_count = 0
+
+    for r in records:
+        st = r.ragas_status.get(metric_name)
+        raw = r.ragas_scores.get(metric_name)
+        if st == "inapplicable":
+            inapplicable_count += 1
+        elif st == "error":
+            error_count += 1
+        elif raw is not None and not isinstance(raw, bool):
+            try:
+                f = float(raw)
+                if math.isfinite(f):
+                    evaluated_vals.append(f)
+                else:
+                    error_count += 1
+            except (TypeError, ValueError):
+                error_count += 1
+        elif metric_name in r.ragas_errors:
+            # Backward-compat for Phase 5 records without explicit `ragas_status`.
+            reason = str(r.ragas_errors.get(metric_name, ""))
+            if "not_applicable" in reason or "inapplicable" in reason:
+                inapplicable_count += 1
+            else:
+                error_count += 1
+        else:
+            error_count += 1
+
+    applicable = max(0, total - inapplicable_count)
+    evaluated = len(evaluated_vals)
+    coverage = round(evaluated / applicable, 4) if applicable > 0 else None
+    mean_val = round(float(np.mean(evaluated_vals)), 4) if evaluated_vals else None
+
+    return {
+        "mean": mean_val,
+        "total_samples": total,
+        "applicable_count": applicable,
+        "evaluated_count": evaluated,
+        "inapplicable_count": inapplicable_count,
+        "execution_failure_count": error_count,
+        "coverage_rate": coverage,
+        # Backward-compat aliases
+        "evaluated": evaluated,
+        "failed_or_skipped": inapplicable_count + error_count,
+        "denominator": total,
     }
 
 
@@ -120,23 +177,10 @@ def aggregate_records(records: Sequence[EvaluationRecord]) -> dict[str, Any]:
             if f != FailureCategory.NONE.value:
                 failure_counts[f] += 1
 
-    ragas_summary: dict[str, dict[str, Any]] = {}
     metric_names = sorted(
-        {k for r in records for k in r.ragas_scores.keys()}
+        {k for r in records for k in (set(r.ragas_scores.keys()) | set(r.ragas_status.keys()))}
     )
-    for m in metric_names:
-        vals = [
-            float(r.ragas_scores[m])
-            for r in records
-            if r.ragas_scores.get(m) is not None and np.isfinite(r.ragas_scores[m])  # type: ignore[arg-type]
-        ]
-        errs = sum(1 for r in records if m in r.ragas_errors)
-        ragas_summary[m] = {
-            "mean": round(float(np.mean(vals)), 4) if vals else None,
-            "evaluated": len(vals),
-            "failed_or_skipped": errs,
-            "denominator": len(records),
-        }
+    ragas_summary = {m: _aggregate_ragas_metric(records, m) for m in metric_names}
 
     correct_abst = sum(1 for r in unsupported if r.abstained)
     incorrect_abst = sum(1 for r in answerable if r.abstained)
@@ -180,4 +224,3 @@ def aggregate_records(records: Sequence[EvaluationRecord]) -> dict[str, Any]:
         "failure_taxonomy": dict(failure_counts),
         "ragas": ragas_summary,
     }
-

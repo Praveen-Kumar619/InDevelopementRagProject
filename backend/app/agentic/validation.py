@@ -43,9 +43,20 @@ _NO_VALUE_DISCLAIMER_RE = re.compile(
 _IDENTIFIER_RE = re.compile(r"\b(?:[A-Z]{2,}(?:-[A-Z0-9.]+)+|[A-Z]+[0-9]+[A-Z0-9.-]*)\b")
 
 
+def _light_stem(word: str) -> str:
+    """Minimal language-agnostic English plural normalization (no dataset-specific rules)."""
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 4 and word.endswith("es") and word[-3] in ("s", "x", "z"):
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
 def _content_terms(text: str) -> set[str]:
     words = re.findall(r"[^\W_]{2,}", text.lower(), re.UNICODE)
-    return {w for w in words if w not in _STOPWORDS}
+    return {_light_stem(w) for w in words if w not in _STOPWORDS}
 
 
 _YEAR_ONLY_RE = re.compile(r"^(?:19|20)\d{2}$")

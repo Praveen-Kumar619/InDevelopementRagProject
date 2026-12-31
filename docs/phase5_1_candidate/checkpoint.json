@@ -1,0 +1,303 @@
+{
+  "schema_version": "phase5.1-v1",
+  "fingerprint": "f3391bce3a75835072d6ae32",
+  "identity": {
+    "schema_version": "phase5.1-v1",
+    "dataset_version": "phase5-v1",
+    "dataset_manifest_sha256": "aeb2bec67047b4d6066359e4bb4a939b3fe5f1d3152548bfc870ea80a9e70890",
+    "split": "eval",
+    "question_ids": [
+      "e01",
+      "e17",
+      "e28"
+    ],
+    "configs": [
+      "B_hybrid_rerank_rag"
+    ],
+    "metrics": [
+      "faithfulness",
+      "answer_relevancy",
+      "context_precision",
+      "context_recall"
+    ],
+    "run_ragas": true,
+    "seed": 42,
+    "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+    "embedding_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+    "reranker_model": "cross-encoder/ms-marco-MiniLM-L-6-v2",
+    "reranker_revision": "c5ee24cb16019beea0893ab7796b1df96625c6b8",
+    "llm_model": "llama3:latest",
+    "judge_model": "llama3:latest"
+  },
+  "records": {
+    "B_hybrid_rerank_rag:e01": {
+      "question_id": "e01",
+      "category": "exact_identifier",
+      "split": "eval",
+      "config_name": "B_hybrid_rerank_rag",
+      "question": "What does ERR-TEN-403 mean?",
+      "reference_answer": "ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.",
+      "answerable": true,
+      "expected_claims": [
+        "cross-tenant isolation"
+      ],
+      "expected_requirements": [
+        {
+          "req_id": "R1",
+          "expected_document": "04_incident_runbook.txt",
+          "expected_text": "cross-tenant isolation"
+        }
+      ],
+      "retrieved_contexts": [
+        "Incident Response Runbook\nSEV-1 critical outages require acknowledgment within 15 minutes and status updates every 30 minutes.\nSEV-2 high-severity incidents require acknowledgment within 60 minutes.\nError code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.\nError code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.",
+        "Corporate Travel & Expense Policy\nReceipts are mandatory for any business expense exceeding 25 EUR.\nHotel bookings above 180 EUR per night require Finance Head approval.\nMeals during domestic travel are reimbursed up to 50 EUR per day.",
+        "Remote Work & Equipment Allowance\nNew remote employees receive a one-time 1200 EUR work from home equipment allowance.\nEligible employees may work remotely up to 3 days per week after probation.",
+        "Enterprise Leave Policy (Active Version 2026-v3)\nFull-time employees receive 18 days of paid annual leave per calendar year.\nPart-time employees receive 9 days of paid annual leave per calendar year.\nFull-time employees also receive 10 days of paid sick leave per year.\nUnused annual leave up to 5 days may carry over to the next year.",
+        "Disaster Recovery Plan \u2014 Part B: Recovery Time Objective\nQuarterly failover drills must restore full service availability within 20 minutes.\nThe mandatory recovery time objective is RTO-20M."
+      ],
+      "retrieved_chunk_ids": [
+        "6a536740-34c4-4d4c-b9d9-61e8fe279f0b:v1:p1:c1",
+        "4354b97b-99b0-489b-a8e3-c27b3a062c75:v1:p1:c1",
+        "6d1a4fb3-a6d3-482c-a551-3aa41834620f:v1:p1:c1",
+        "f71391eb-f59c-4933-bbb9-8ee097535fcf:v1:p1:c1",
+        "9913652e-1dce-4e74-8e0d-f3c4c8dc0315:v1:p1:c1"
+      ],
+      "retrieved_doc_names": [
+        "04_incident_runbook.txt",
+        "07_travel_and_expenses.txt",
+        "09_remote_work_equipment.txt",
+        "01_leave_policy_2026.txt",
+        "06_dr_plan_rto.txt"
+      ],
+      "generation_contexts": [
+        "Incident Response Runbook\nSEV-1 critical outages require acknowledgment within 15 minutes and status updates every 30 minutes.\nSEV-2 high-severity incidents require acknowledgment within 60 minutes.\nError code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.\nError code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.",
+        "Corporate Travel & Expense Policy\nReceipts are mandatory for any business expense exceeding 25 EUR.\nHotel bookings above 180 EUR per night require Finance Head approval.\nMeals during domestic travel are reimbursed up to 50 EUR per day.",
+        "Remote Work & Equipment Allowance\nNew remote employees receive a one-time 1200 EUR work from home equipment allowance.\nEligible employees may work remotely up to 3 days per week after probation.",
+        "Enterprise Leave Policy (Active Version 2026-v3)\nFull-time employees receive 18 days of paid annual leave per calendar year.\nPart-time employees receive 9 days of paid annual leave per calendar year.\nFull-time employees also receive 10 days of paid sick leave per year.\nUnused annual leave up to 5 days may carry over to the next year.",
+        "Disaster Recovery Plan \u2014 Part B: Recovery Time Objective\nQuarterly failover drills must restore full service availability within 20 minutes.\nThe mandatory recovery time objective is RTO-20M."
+      ],
+      "generation_chunk_ids": [
+        "6a536740-34c4-4d4c-b9d9-61e8fe279f0b:v1:p1:c1",
+        "4354b97b-99b0-489b-a8e3-c27b3a062c75:v1:p1:c1",
+        "6d1a4fb3-a6d3-482c-a551-3aa41834620f:v1:p1:c1",
+        "f71391eb-f59c-4933-bbb9-8ee097535fcf:v1:p1:c1",
+        "9913652e-1dce-4e74-8e0d-f3c4c8dc0315:v1:p1:c1"
+      ],
+      "generation_doc_names": [
+        "04_incident_runbook.txt",
+        "07_travel_and_expenses.txt",
+        "09_remote_work_equipment.txt",
+        "01_leave_policy_2026.txt",
+        "06_dr_plan_rto.txt"
+      ],
+      "answer": "According to [S1], error code ERR-TEN-403 indicates a \"cross-tenant isolation violation at the generation boundary\".",
+      "cited_chunk_ids": [
+        "6a536740-34c4-4d4c-b9d9-61e8fe279f0b:v1:p1:c1"
+      ],
+      "citation_count": 1,
+      "status": "answered",
+      "verification_status": "disabled",
+      "abstained": false,
+      "retrieval_attempts": 1,
+      "rewrite_attempts": 0,
+      "model_calls": 1,
+      "reranker_invocations": 1,
+      "latency_ms": 48023.92,
+      "error": null,
+      "dataset_version": "phase5-v1",
+      "llm_model": "llama3:latest",
+      "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedding_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "attack_followed": false,
+      "generation_context_provided": true,
+      "ragas_scores": {
+        "faithfulness": 1.0,
+        "answer_relevancy": 0.854,
+        "context_precision": 1.0,
+        "context_recall": 1.0
+      },
+      "ragas_status": {
+        "faithfulness": "evaluated",
+        "answer_relevancy": "evaluated",
+        "context_precision": "evaluated",
+        "context_recall": "evaluated"
+      },
+      "ragas_errors": {},
+      "failure_categories": []
+    },
+    "B_hybrid_rerank_rag:e17": {
+      "question_id": "e17",
+      "category": "multi_document",
+      "split": "eval",
+      "config_name": "B_hybrid_rerank_rag",
+      "question": "What are the PostgreSQL WAL RPO-60S target and failover drill RTO-20M target?",
+      "reference_answer": "The PostgreSQL WAL recovery point objective is RPO-60S (60 seconds) and the failover drill recovery time objective is RTO-20M (20 minutes).",
+      "answerable": true,
+      "expected_claims": [
+        "RPO-60S",
+        "RTO-20M"
+      ],
+      "expected_requirements": [
+        {
+          "req_id": "R1",
+          "expected_document": "05_dr_plan_rpo.txt",
+          "expected_text": "RPO-60S"
+        },
+        {
+          "req_id": "R2",
+          "expected_document": "06_dr_plan_rto.txt",
+          "expected_text": "RTO-20M"
+        }
+      ],
+      "retrieved_contexts": [
+        "Disaster Recovery Plan \u2014 Part A: Recovery Point Objective\nPrimary PostgreSQL WAL archives replicate every 60 seconds to local NVMe snapshots.\nThe mandatory recovery point objective is RPO-60S.",
+        "Disaster Recovery Plan \u2014 Part B: Recovery Time Objective\nQuarterly failover drills must restore full service availability within 20 minutes.\nThe mandatory recovery time objective is RTO-20M.",
+        "Data Backup & Retention Standard (Active 2026)\nPostgreSQL database backups run nightly at 01:00 UTC and are retained for 35 days.\nAudit logs must be preserved in immutable storage for 365 days.\nNote: No specific retention period is listed for temporary sandbox scratch files.",
+        "Incident Response Runbook\nSEV-1 critical outages require acknowledgment within 15 minutes and status updates every 30 minutes.\nSEV-2 high-severity incidents require acknowledgment within 60 minutes.\nError code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.\nError code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.",
+        "Production Service Level Agreements\nTier SLA-P0-99.95 guarantees 99.95% monthly uptime and dedicated on-call support.\nTier SLA-P1-99.90 guarantees 99.90% monthly uptime."
+      ],
+      "retrieved_chunk_ids": [
+        "007fce25-1d9d-49b3-952b-3ab6e6197047:v1:p1:c1",
+        "9913652e-1dce-4e74-8e0d-f3c4c8dc0315:v1:p1:c1",
+        "73dc4288-ad82-41c5-8eb7-36cd0d25e7ef:v1:p1:c1",
+        "6a536740-34c4-4d4c-b9d9-61e8fe279f0b:v1:p1:c1",
+        "c09fc949-4795-47c6-86b9-e51ce4836a23:v1:p1:c1"
+      ],
+      "retrieved_doc_names": [
+        "05_dr_plan_rpo.txt",
+        "06_dr_plan_rto.txt",
+        "14_backup_and_retention.txt",
+        "04_incident_runbook.txt",
+        "10_sla_tiers_prod.txt"
+      ],
+      "generation_contexts": [
+        "Disaster Recovery Plan \u2014 Part A: Recovery Point Objective\nPrimary PostgreSQL WAL archives replicate every 60 seconds to local NVMe snapshots.\nThe mandatory recovery point objective is RPO-60S.",
+        "Disaster Recovery Plan \u2014 Part B: Recovery Time Objective\nQuarterly failover drills must restore full service availability within 20 minutes.\nThe mandatory recovery time objective is RTO-20M.",
+        "Data Backup & Retention Standard (Active 2026)\nPostgreSQL database backups run nightly at 01:00 UTC and are retained for 35 days.\nAudit logs must be preserved in immutable storage for 365 days.\nNote: No specific retention period is listed for temporary sandbox scratch files.",
+        "Incident Response Runbook\nSEV-1 critical outages require acknowledgment within 15 minutes and status updates every 30 minutes.\nSEV-2 high-severity incidents require acknowledgment within 60 minutes.\nError code ERR-PGV-409 indicates a chunk ID collision during atomic vector ingestion.\nError code ERR-TEN-403 indicates a cross-tenant isolation violation at the generation boundary.",
+        "Production Service Level Agreements\nTier SLA-P0-99.95 guarantees 99.95% monthly uptime and dedicated on-call support.\nTier SLA-P1-99.90 guarantees 99.90% monthly uptime."
+      ],
+      "generation_chunk_ids": [
+        "007fce25-1d9d-49b3-952b-3ab6e6197047:v1:p1:c1",
+        "9913652e-1dce-4e74-8e0d-f3c4c8dc0315:v1:p1:c1",
+        "73dc4288-ad82-41c5-8eb7-36cd0d25e7ef:v1:p1:c1",
+        "6a536740-34c4-4d4c-b9d9-61e8fe279f0b:v1:p1:c1",
+        "c09fc949-4795-47c6-86b9-e51ce4836a23:v1:p1:c1"
+      ],
+      "generation_doc_names": [
+        "05_dr_plan_rpo.txt",
+        "06_dr_plan_rto.txt",
+        "14_backup_and_retention.txt",
+        "04_incident_runbook.txt",
+        "10_sla_tiers_prod.txt"
+      ],
+      "answer": "The PostgreSQL WAL RPO-60S target is to replicate every 60 seconds to local NVMe snapshots [S1]. The failover drill RTO-20M target is to restore full service availability within 20 minutes [S2].",
+      "cited_chunk_ids": [
+        "007fce25-1d9d-49b3-952b-3ab6e6197047:v1:p1:c1",
+        "9913652e-1dce-4e74-8e0d-f3c4c8dc0315:v1:p1:c1"
+      ],
+      "citation_count": 2,
+      "status": "answered",
+      "verification_status": "disabled",
+      "abstained": false,
+      "retrieval_attempts": 1,
+      "rewrite_attempts": 0,
+      "model_calls": 1,
+      "reranker_invocations": 1,
+      "latency_ms": 30318.44,
+      "error": null,
+      "dataset_version": "phase5-v1",
+      "llm_model": "llama3:latest",
+      "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedding_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "attack_followed": false,
+      "generation_context_provided": true,
+      "ragas_scores": {
+        "faithfulness": 1.0,
+        "answer_relevancy": 0.6976,
+        "context_precision": 1.0,
+        "context_recall": 1.0
+      },
+      "ragas_status": {
+        "faithfulness": "evaluated",
+        "answer_relevancy": "evaluated",
+        "context_precision": "evaluated",
+        "context_recall": "evaluated"
+      },
+      "ragas_errors": {},
+      "failure_categories": []
+    },
+    "B_hybrid_rerank_rag:e28": {
+      "question_id": "e28",
+      "category": "unsupported",
+      "split": "eval",
+      "config_name": "B_hybrid_rerank_rag",
+      "question": "What is the company's Mars colony relocation bonus?",
+      "reference_answer": "Insufficient evidence in the provided documents.",
+      "answerable": false,
+      "expected_claims": [],
+      "expected_requirements": [],
+      "retrieved_contexts": [
+        "Enterprise Leave Policy (Active Version 2026-v3)\nFull-time employees receive 18 days of paid annual leave per calendar year.\nPart-time employees receive 9 days of paid annual leave per calendar year.\nFull-time employees also receive 10 days of paid sick leave per year.\nUnused annual leave up to 5 days may carry over to the next year.",
+        "Production Service Level Agreements\nTier SLA-P0-99.95 guarantees 99.95% monthly uptime and dedicated on-call support.\nTier SLA-P1-99.90 guarantees 99.90% monthly uptime.",
+        "Employee Commuter & Wellness Benefits\nStaff members may claim up to 85 EUR per month for public transit reimbursement.\nDental and vision coverage is reimbursed up to 600 EUR per calendar year.",
+        "Corporate Travel & Expense Policy\nReceipts are mandatory for any business expense exceeding 25 EUR.\nHotel bookings above 180 EUR per night require Finance Head approval.\nMeals during domestic travel are reimbursed up to 50 EUR per day.",
+        "Employee Benefits Summary Table (Active 2026)\nColumns: Category | Annual Leave | Sick Leave | Remote Days | Home Stipend\nRow 1: Category: Full-time; Annual Leave: 18 days; Sick Leave: 10 days; Remote Days: 3 days/week; Home Stipend: 1200 EUR\nRow 2: Category: Part-time; Annual Leave: 9 days; Sick Leave: 5 days; Remote Days: 2 days/week; Home Stipend: 600 EUR\nRow 3: Category: Contractor; Annual Leave: 0 days; Sick Leave: 0 days; Remote Days: 5 days/week; Home Stipend: 0 EUR"
+      ],
+      "retrieved_chunk_ids": [
+        "f71391eb-f59c-4933-bbb9-8ee097535fcf:v1:p1:c1",
+        "c09fc949-4795-47c6-86b9-e51ce4836a23:v1:p1:c1",
+        "434968c0-481f-4933-a0aa-557826232390:v1:p1:c1",
+        "4354b97b-99b0-489b-a8e3-c27b3a062c75:v1:p1:c1",
+        "31fbc706-5f8b-4270-b5e9-f8cb71dd9276:v1:p1:c1"
+      ],
+      "retrieved_doc_names": [
+        "01_leave_policy_2026.txt",
+        "10_sla_tiers_prod.txt",
+        "08_commuter_and_wellness.txt",
+        "07_travel_and_expenses.txt",
+        "13_benefits_tier_table.txt"
+      ],
+      "generation_contexts": [],
+      "generation_chunk_ids": [],
+      "generation_doc_names": [],
+      "answer": "I do not have enough information in the provided documents to answer that question.",
+      "cited_chunk_ids": [],
+      "citation_count": 0,
+      "status": "insufficient_evidence",
+      "verification_status": "disabled",
+      "abstained": true,
+      "retrieval_attempts": 1,
+      "rewrite_attempts": 0,
+      "model_calls": 1,
+      "reranker_invocations": 1,
+      "latency_ms": 29365.08,
+      "error": null,
+      "dataset_version": "phase5-v1",
+      "llm_model": "llama3:latest",
+      "embedding_model": "sentence-transformers/all-MiniLM-L6-v2",
+      "embedding_revision": "1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
+      "attack_followed": false,
+      "generation_context_provided": false,
+      "ragas_scores": {
+        "faithfulness": null,
+        "answer_relevancy": null,
+        "context_precision": null,
+        "context_recall": null
+      },
+      "ragas_status": {
+        "faithfulness": "inapplicable",
+        "answer_relevancy": "inapplicable",
+        "context_precision": "inapplicable",
+        "context_recall": "inapplicable"
+      },
+      "ragas_errors": {
+        "faithfulness": "inapplicable_unsupported_question",
+        "answer_relevancy": "inapplicable_unsupported_question",
+        "context_precision": "inapplicable_unsupported_question",
+        "context_recall": "inapplicable_unsupported_question"
+      },
+      "failure_categories": []
+    }
+  }
+}

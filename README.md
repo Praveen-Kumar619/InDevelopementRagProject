@@ -67,10 +67,11 @@ From the project root:
 ## Offline Mode
 After downloading `sentence-transformers/all-MiniLM-L6-v2` once, pass `--offline` to CLI commands (or set `$env:HF_HUB_OFFLINE = "1"` / `export HF_HUB_OFFLINE=1`). This passes `local_files_only=True` to Sentence Transformers so no remote model repository calls are made.
 
-## Run Phase 5 Evaluation & Regression Gate
+## Run Phase 5.1 Resumable Evaluation, Regression Gate & Baseline Promotion
     cd backend
-    python -m app.evaluation.runner --split eval
-    python -m app.evaluation.regression --baseline ../docs/phase5_regression_baseline.json --candidate ../docs/phase5_benchmark_results.json
+    python -m app.evaluation.runner --configs B_hybrid_rerank_rag --metrics faithfulness answer_relevancy context_precision context_recall --subset-ids e01 e17 e28 --output-dir ../docs/phase5_1_candidate --resume
+    python -m app.evaluation.regression --baseline ../docs/phase5_regression_baseline.json --candidate ../docs/phase5_benchmark_results.json --config B_hybrid_rerank_rag --require-ragas faithfulness context_recall
+    python -m app.evaluation.baseline --candidate ../docs/phase5_1_candidate/benchmark_results.json --config B_hybrid_rerank_rag --approve-to ../docs/approved_baseline.json
 
 ## Run Phase 4 Stateful Agentic RAG (LangChain + LangGraph)
     cd backend

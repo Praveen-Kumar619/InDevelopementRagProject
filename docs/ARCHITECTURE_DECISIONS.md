@@ -252,3 +252,25 @@
     `hybrid_rerank` remains recommended for routine single-hop workloads (`1.0000` fact correctness,
     `0` evidence lost), while agentic loops are reserved for workflows needing claim-level
     verification or corrective retries.
+59. **Versioned regression schema & explicit baseline promotion (Phase 5.1 M1–M2):**
+    `regression.py` normalizes both `phase5.1-v1` artifacts and legacy Phase 5
+    `tier2_3_e2e_ragas.<config>` JSONs, requires explicit `--config` on multi-config artifacts,
+    enforces full evaluation identity comparability, gates both RAGAS means and `coverage_rate`,
+    and treats latency as informational when hardware differs. Ordinary `runner.py` runs write to
+    isolated candidate directories and never overwrite approved baselines; promotion requires
+    explicit `python -m app.evaluation.baseline`.
+60. **Metric-specific applicability & explicit context metadata (Phase 5.1 M3–M5):**
+    All four genuine RAGAS metrics (`faithfulness`, `answer_relevancy`, `context_precision`,
+    `context_recall`) are configurable via CLI. Retrieval metrics evaluate ALL answerable
+    questions even when generation abstains; generation metrics evaluate substantive non-abstained
+    answers only. `RAGAnswer.generation_context` uses `None` (missing legacy metadata) vs `()`
+    (explicitly empty) so `retrieved` is never silently substituted.
+61. **Atomic checkpoint resumability & CI hardening (Phase 5.1 M6–M7):**
+    Evaluation checkpoints persist atomically (`.tmp` + `os.replace`) keyed by a SHA-256
+    fingerprint of evaluation identity, supporting `--resume` and `--retry-failed`.
+    `.github/workflows/ci-eval.yml` runs fast unit/schema/CLI checks on PRs and restricts
+    self-hosted real-model fresh-candidate evaluation to manual `workflow_dispatch`.
+62. **Targeted plural-stemming fix for heuristic grading (Phase 5.1 M8):**
+    Root-cause inspection of Phase 5 `D_full_agentic` failure on `e08` revealed exact-string
+    overlap dropped rank #1 (`"Receipts"` vs `"receipt"`). Added minimal language-agnostic
+    `_light_stem()` plural normalization in `validation.py` without dataset-specific rules.
