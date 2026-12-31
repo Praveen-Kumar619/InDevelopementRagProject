@@ -158,8 +158,15 @@
   - `context_precision`: **`1.0000`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
   - `context_recall`: **`1.0000`** (`2/2` applicable, `1` unsupported inapplicable, `0` errors)
 
+## Completed Phase 6 (Enterprise Authentication, RBAC, Document ACLs & PostgreSQL RLS)
+- **Milestone 0 — Final Phase 5.1 regression fixes:** Enforced complete identity metadata, schema compatibility, `[0.0, 1.0]` range validation, internal RAGAS denominator consistency, `expected_fact_coverage` regression checks, and fresh run-specific candidate dirs in `.github/workflows/ci-eval.yml`.
+- **Milestones 1–2 — Architecture, threat model & auth (`PyJWT==2.15.1`, `bcrypt==5.1.0`, `cryptography==51.0.1`):** Created `docs/SECURITY_ARCHITECTURE.md`, `docs/THREAT_MODEL.md`, `docs/AUTHENTICATION_SETUP.md`, `LocalJWTAuthProvider` (HS256, disabled by default), and `EntraIDAuthProvider` (RS256, mocked JWKS, trusted `tid`, ID-token rejection).
+- **Milestones 3–6 — Security schema, RBAC, ACLs & PostgreSQL RLS (`008_phase_6_security_and_rls`):** Added `tenants`, `users`, `external_identities`, `tenant_memberships`, `roles`, `permissions`, `role_permissions`, `membership_roles`, `groups`, `group_memberships`, `document_acls` (default-restricted, deny precedence), `security_audit_events`, `app_doc_read_allowed()`, RLS policies on `documents`/`document_pages`/`chunks`/`document_acls`/`security_audit_events`, and restricted `rag_runtime` role (`NOBYPASSRLS`, append-only audit). Applied non-destructively to dev DB.
+- **Milestones 7–12 — Permission-aware RAG, secrets & audit:** Implemented `SecureHybridRetriever` (ACL-filtered SQL + RLS + ACL-fingerprinted BM25 cache), `SecureRAGService` (thread ownership + pre-gen ACL revalidation), `SecureDocumentService`, `SecretProvider` (`EnvSecretProvider` + optional `AzureKeyVaultSecretProvider`), and redacting `AuditLogger`.
+- **Milestones 13–15 — Adversarial, RLS & live E2E security verification:** `test_phase6_security.py` **5/5 passed in 74.50s** (real `rag_runtime` RLS, reranker spy, ACL revocation, append-only audit, and live Ollama HR-vs-employee demo).
+
 ## Planned (not yet implemented)
-- Phase 6+: Enterprise authentication (Entra ID), RBAC, document ACLs, PostgreSQL Row-Level Security, FastAPI production API, React UI, Azure/Kubernetes, 5,000+ doc ANN scaling.
+- Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 
 ## Known limitations
 - Tenant scoping and checkpoint ownership are application-enforced (not full auth, RBAC, document ACLs, or PostgreSQL RLS — Phase 6).

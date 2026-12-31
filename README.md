@@ -3,7 +3,8 @@
 A local-first, zero-cost knowledge assistant, built step by step for learning.
 
 ## Status
-**Implemented and verified (Phases 1–5 complete):**
+**Implemented and verified (Phases 1–6 complete):**
+- **Phase 6 Enterprise Security (`backend/app/security/`, migration `008_phase_6_security_and_rls`):** Local dev JWT (`HS256`, disabled by default) + Microsoft Entra ID-compatible (`RS256`, mocked JWKS) auth (`PyJWT==2.15.1`, `bcrypt==5.1.0`, `cryptography==51.0.1`), tenant-scoped granular RBAC, default-restricted `document_acls` with deny precedence, PostgreSQL Row-Level Security (`app_doc_read_allowed()`, restricted `rag_runtime` role `NOBYPASSRLS`), `SecureHybridRetriever` (SQL/RLS + ACL-fingerprinted BM25 cache), `SecureRAGService` (thread ownership + pre-gen ACL revalidation), `SecureDocumentService`, `SecretProvider` (`EnvSecretProvider` + optional `AzureKeyVaultSecretProvider`), and append-oriented redacting `AuditLogger`.
 - **Phase 5 RAGAS Evaluation & Regression Gates (`backend/app/evaluation/`):** Genuine local `ragas==0.4.4` (`Faithfulness`, `AnswerRelevancy`, `LLMContextPrecisionWithReference`, `LLMContextRecall`) wrapped around local Ollama + offline `LocalEmbedder` (zero external API keys), versioned dataset `data/eval_phase5/` (14 synthetic docs, 42 questions: 12 tuning / 30 held-out eval), deterministic metrics & `FailureCategory` taxonomy, automated regression checker (`python -m app.evaluation.regression`, exit codes `0`/`1`/`2`), and `.github/workflows/ci-eval.yml`.
 - **Phase 4 Agentic RAG (`backend/app/agentic/`):** Genuine `langchain-core==1.9.8` (`Document`, `BaseRetriever`, `BaseChatModel`, `ChatPromptTemplate`) and `langgraph==1.3.6` (`StateGraph` + `InMemorySaver` tenant-scoped checkpointing) orchestrating 11 nodes: query analysis, rewriting/decomposition, adaptive routing (`fixed`/`heuristic`/`llm_adaptive`), revision-aware multi-query retrieval, conditional cross-encoder reranking, relevance/sufficiency grading, bounded corrective retrieval, grounded generation, deterministic + optional LLM citation/grounding validation, and safe abstention with structured execution traces and CLI (`python -m app.agentic.service`).
 - Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
@@ -19,7 +20,7 @@ A local-first, zero-cost knowledge assistant, built step by step for learning.
 - Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
 - End-to-end basic local RAG generation with Ollama (`backend/app/generation/`): loopback-only endpoint enforcement (blocks remote hosts, redirects, and proxies by default), defense-in-depth generation-boundary tenant checks, XML-delimited `<source>` context builder (dedupes chunk IDs, skips empty chunks, honors char budget), strict `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`), rejection of empty/uncited/unknown-citation/mixed-abstention/truncated outputs, standardized abstention, and full citation metadata. *(Note: valid `[S#]` references verify reference integrity only, not automated semantic faithfulness.)*
 
-**Not yet implemented:** RAGAS automated evaluation (Phase 5), full enterprise auth/RBAC/PostgreSQL RLS (Phase 6), FastAPI/React UI, or Azure/Kubernetes deployment.
+**Not yet implemented:** Production FastAPI backend & React frontend (Phase 7), live Azure Entra ID & Key Vault deployment, and 5,000+ doc ANN scaling.
 
 ## Setup (verified with Python 3.13.5 on Windows)
 From the project root:
@@ -98,7 +99,7 @@ Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
     $env:OLLAMA_CPU = "1"
     python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
 
-*(Total unique tests: **161** — all passing, including genuine local `ragas==0.4.4` `Faithfulness`, live real-Ollama grounding verification, PostgreSQL, OCR, cross-encoder, and unit suites.)*
+*(Total unique tests: **172** — including Phase 6 auth, RBAC, ACL, real PostgreSQL `rag_runtime` RLS, reranker spy, and live Ollama HR-vs-employee security demo.)*
 
 Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
 

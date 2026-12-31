@@ -274,3 +274,12 @@
     Root-cause inspection of Phase 5 `D_full_agentic` failure on `e08` revealed exact-string
     overlap dropped rank #1 (`"Receipts"` vs `"receipt"`). Added minimal language-agnostic
     `_light_stem()` plural normalization in `validation.py` without dataset-specific rules.
+63. **Defense-in-depth auth, RBAC, ACLs & PostgreSQL RLS (Phase 6):**
+    Layered security enforces: (1) cryptographic JWT verification (`LocalJWTAuthProvider` HS256
+    disabled by default, `EntraIDAuthProvider` RS256 with mocked JWKS validation),
+    (2) tenant-scoped granular RBAC (`default deny`, separation of duties so `tenant_admin`
+    does not automatically get `document:read`), (3) default-restricted `document_acls` with
+    explicit `deny` overriding `allow`, (4) PostgreSQL RLS (`app_doc_read_allowed()`) tested
+    directly under non-superuser `rag_runtime` (`NOBYPASSRLS`) via transaction-local
+    `set_config(..., TRUE)`, (5) ACL-fingerprinted BM25 caching + pre-rerank/pre-generation
+    revalidation, and (6) append-oriented, redacting `security_audit_events`.

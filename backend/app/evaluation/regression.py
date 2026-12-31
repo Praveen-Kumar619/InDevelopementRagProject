@@ -170,9 +170,32 @@ def check_regression(
             )
         )
 
-    # Require key identity metadata when both artifacts are phase5.1-v1 or newer.
-    if b.get("schema_version") == EVAL_SCHEMA_VERSION or c.get("schema_version") == EVAL_SCHEMA_VERSION:
-        for req_key in ("dataset_version", "config_name", "embedding_model"):
+    # Validate schema compatibility when mixing legacy vs modern artifacts unless explicit.
+    b_sv, c_sv = b.get("schema_version"), c.get("schema_version")
+    if b_sv != c_sv and "phase5-legacy" in (b_sv, c_sv):
+        issues.append(
+            RegressionIssue(
+                metric="schema_version",
+                severity="incompatible",
+                baseline_value=b_sv,
+                candidate_value=c_sv,
+                message=f"Schema mismatch: baseline='{b_sv}' vs candidate='{c_sv}'. Legacy and modern artifacts are not directly comparable.",
+            )
+        )
+
+    # Require complete identity metadata for modern (phase5.1-v1) artifacts.
+    if b_sv == EVAL_SCHEMA_VERSION or c_sv == EVAL_SCHEMA_VERSION:
+        for req_key in (
+            "dataset_version",
+            "dataset_manifest_sha256",
+            "split",
+            "question_ids",
+            "config_name",
+            "embedding_model",
+            "embedding_revision",
+            "llm_model",
+            "judge_model",
+        ):
             if not b.get(req_key) or not c.get(req_key):
                 issues.append(
                     RegressionIssue(
@@ -187,12 +210,17 @@ def check_regression(
     b_m = b["metrics"]
     c_m = c["metrics"]
 
-    # 2. Mandatory lower-is-worse checks
-    for name, max_drop in (
-        ("retrieval_evidence_recall", th.max_evidence_recall_drop),
-        ("generation_context_full_hit", th.max_multi_evidence_coverage_drop),
-    ):
+    # 2. Mandatory lower-is-worse checks (with [0.0, 1.0] range validation)
+    drop_specs: list[tuple[str, float, bool]] = [
+        ("retrieval_evidence_recall", th.max_evidence_recall_drop, True),
+        ("generation_context_full_hit", th.max_multi_evidence_coverage_drop, True),
+        ("expected_fact_coverage", th.max_evidence_recall_drop, False),
+        ("expected_fact_full_rate", th.max_multi_evidence_coverage_drop, False),
+    ]
+    for name, max_drop, required in drop_specs:
         bv, cv = b_m.get(name), c_m.get(name)
+        if bv is None and cv is None and not required:
+            continue
         if not _is_valid_num(bv) or not _is_valid_num(cv):
             issues.append(
                 RegressionIssue(
@@ -201,6 +229,17 @@ def check_regression(
                     baseline_value=bv,
                     candidate_value=cv,
                     message=f"Missing or non-finite mandatory metric '{name}'.",
+                )
+            )
+            continue
+        if not (0.0 <= float(bv) <= 1.0) or not (0.0 <= float(cv) <= 1.0):
+            issues.append(
+                RegressionIssue(
+                    metric=name,
+                    severity="incompatible",
+                    baseline_value=bv,
+                    candidate_value=cv,
+                    message=f"Metric '{name}' out of valid normalized range [0.0, 1.0].",
                 )
             )
             continue
@@ -270,6 +309,17 @@ def check_regression(
                 )
             )
             continue
+        if not (0.0 <= float(bv) <= 1.0) or not (0.0 <= float(cv) <= 1.0):
+            issues.append(
+                RegressionIssue(
+                    metric=f"ragas.{m_name}",
+                    severity="incompatible",
+                    baseline_value=bv,
+                    candidate_value=cv,
+                    message=f"RAGAS '{m_name}' score out of valid range [0.0, 1.0].",
+                )
+            )
+            continue
         allowed = ragas_limits.get(m_name, 0.08)
         drop = float(bv) - float(cv)
         if drop > allowed:
@@ -283,9 +333,21 @@ def check_regression(
                 )
             )
 
-        # Coverage check (never let high mean score on tiny coverage silently pass!).
+        # Require coverage & internal denominator consistency on modern schema artifacts.
         b_cov, c_cov = b_entry.get("coverage_rate"), c_entry.get("coverage_rate")
-        if _is_valid_num(b_cov) and _is_valid_num(c_cov):
+        if (b_sv == EVAL_SCHEMA_VERSION or c_sv == EVAL_SCHEMA_VERSION) and (
+            not _is_valid_num(b_cov) or not _is_valid_num(c_cov)
+        ):
+            issues.append(
+                RegressionIssue(
+                    metric=f"ragas.{m_name}.coverage_rate",
+                    severity="missing_metric",
+                    baseline_value=b_cov,
+                    candidate_value=c_cov,
+                    message=f"Missing required coverage_rate for RAGAS metric '{m_name}'.",
+                )
+            )
+        elif _is_valid_num(b_cov) and _is_valid_num(c_cov):
             cov_drop = float(b_cov) - float(c_cov)
             if cov_drop > th.max_ragas_coverage_drop:
                 issues.append(
@@ -300,6 +362,26 @@ def check_regression(
                         ),
                     )
                 )
+        for tag, entry in (("baseline", b_entry), ("candidate", c_entry)):
+            tot = entry.get("total_samples")
+            app = entry.get("applicable_count")
+            inapp = entry.get("inapplicable_count")
+            ev = entry.get("evaluated_count")
+            err = entry.get("execution_failure_count")
+            if all(isinstance(x, int) and not isinstance(x, bool) for x in (tot, app, inapp, ev, err)):
+                if app + inapp != tot or ev + err != app:
+                    issues.append(
+                        RegressionIssue(
+                            metric=f"ragas.{m_name}.denominators",
+                            severity="incompatible",
+                            baseline_value=None,
+                            candidate_value=None,
+                            message=(
+                                f"Inconsistent {tag} denominators for '{m_name}': "
+                                f"total={tot}, app={app}, inapp={inapp}, eval={ev}, err={err}."
+                            ),
+                        )
+                    )
 
     # 5. Latency comparison (enforced only on matching hardware; informational otherwise).
     b_lat, c_lat = b_m.get("mean_latency_ms"), c_m.get("mean_latency_ms")

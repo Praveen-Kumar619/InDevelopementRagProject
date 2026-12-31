@@ -271,3 +271,17 @@ dense codes or short words can exceed a 256-token embedding limit and be silentl
 - **Distinguishing `None` vs. `()` for generation context:** In Python, `if ans.generation_context`
   treats an explicitly empty tuple `()` the same as `None` (missing metadata). Using
   `is not None` ensures an empty context stays empty instead of silently copying `retrieved`.
+
+## Phase 6 — Enterprise Authentication, RBAC, Document ACLs & PostgreSQL RLS
+- **Authentication vs. Authorization:** *Authentication* proves who you are (JWT signature,
+  issuer, audience, expiry). *Authorization* proves what you may access (tenant membership,
+  granular RBAC permission, and document-level ACL). An Entra directory `tid` is NOT
+  automatically a workspace `tenant_id`.
+- **Why PostgreSQL RLS matters (Defense in Depth):** Even if an application bug forgets a
+  `WHERE` clause, `rag_runtime` (`NOSUPERUSER`, `NOBYPASSRLS`) is forced through
+  `app_doc_read_allowed()` using transaction-local `SET LOCAL` settings — missing context
+  returns zero rows, and pooled connections clear settings automatically on commit/rollback.
+- **Why pre-retrieval filtering beats post-retrieval filtering:** Filtering only after top-k
+  ranking lets unauthorized documents displace authorized ones *and* risks leaking restricted
+  text into rerankers or LLM prompts. Filtering inside SQL/RLS and building BM25 indexes
+  strictly from authorized document IDs prevents both.

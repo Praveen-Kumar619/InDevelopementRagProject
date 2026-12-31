@@ -553,6 +553,327 @@ def _apply_007_phase_3_1_corpus_revisions(cur: Any) -> None:
     )
 
 
+def _apply_008_phase_6_security_and_rls(cur: Any) -> None:
+    """Add Phase 6 security schema (users, tenants, RBAC, ACLs, audit) and PostgreSQL RLS.
+
+    Non-destructive: preserves all existing documents and embeddings. Existing documents
+    receive NO automatic public ACL row (default-restricted access).
+    """
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tenants (
+            tenant_id TEXT PRIMARY KEY CHECK (length(btrim(tenant_id)) > 0),
+            display_name TEXT NOT NULL,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        INSERT INTO tenants (tenant_id, display_name, is_active)
+        SELECT DISTINCT tenant_id, tenant_id, TRUE
+        FROM documents
+        ON CONFLICT (tenant_id) DO NOTHING;
+
+        CREATE TABLE IF NOT EXISTS users (
+            user_id TEXT PRIMARY KEY CHECK (length(btrim(user_id)) > 0),
+            email TEXT NOT NULL UNIQUE CHECK (length(btrim(email)) > 0),
+            password_hash TEXT,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE TABLE IF NOT EXISTS external_identities (
+            provider TEXT NOT NULL CHECK (length(btrim(provider)) > 0),
+            external_subject TEXT NOT NULL CHECK (length(btrim(external_subject)) > 0),
+            external_tenant_id TEXT,
+            user_id TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (provider, external_subject)
+        );
+
+        CREATE TABLE IF NOT EXISTS tenant_memberships (
+            tenant_id TEXT NOT NULL REFERENCES tenants (tenant_id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users (user_id) ON DELETE CASCADE,
+            is_active BOOLEAN NOT NULL DEFAULT TRUE,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS roles (
+            role_name TEXT PRIMARY KEY,
+            description TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS permissions (
+            permission_name TEXT PRIMARY KEY,
+            description TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS role_permissions (
+            role_name TEXT NOT NULL REFERENCES roles (role_name) ON DELETE CASCADE,
+            permission_name TEXT NOT NULL REFERENCES permissions (permission_name) ON DELETE CASCADE,
+            PRIMARY KEY (role_name, permission_name)
+        );
+
+        CREATE TABLE IF NOT EXISTS membership_roles (
+            tenant_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            role_name TEXT NOT NULL REFERENCES roles (role_name) ON DELETE CASCADE,
+            PRIMARY KEY (tenant_id, user_id, role_name),
+            FOREIGN KEY (tenant_id, user_id)
+                REFERENCES tenant_memberships (tenant_id, user_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS groups (
+            tenant_id TEXT NOT NULL REFERENCES tenants (tenant_id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL CHECK (length(btrim(group_id)) > 0),
+            display_name TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, group_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS group_memberships (
+            tenant_id TEXT NOT NULL,
+            group_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            PRIMARY KEY (tenant_id, group_id, user_id),
+            FOREIGN KEY (tenant_id, group_id)
+                REFERENCES groups (tenant_id, group_id)
+                ON DELETE CASCADE,
+            FOREIGN KEY (tenant_id, user_id)
+                REFERENCES tenant_memberships (tenant_id, user_id)
+                ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS document_acls (
+            tenant_id TEXT NOT NULL,
+            document_id UUID NOT NULL,
+            document_version INTEGER NOT NULL CHECK (document_version >= 1),
+            principal_type TEXT NOT NULL CHECK (principal_type IN ('user', 'group', 'tenant_wide')),
+            principal_id TEXT NOT NULL CHECK (length(btrim(principal_id)) > 0),
+            permission TEXT NOT NULL DEFAULT 'read' CHECK (permission IN ('read', 'write', 'admin')),
+            effect TEXT NOT NULL DEFAULT 'allow' CHECK (effect IN ('allow', 'deny')),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (tenant_id, document_id, document_version, principal_type, principal_id, permission),
+            FOREIGN KEY (tenant_id, document_id, document_version)
+                REFERENCES documents (tenant_id, document_id, document_version)
+                ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_document_acls_lookup
+            ON document_acls (tenant_id, principal_type, principal_id, permission, effect);
+
+        CREATE TABLE IF NOT EXISTS security_audit_events (
+            event_id UUID PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            outcome TEXT NOT NULL CHECK (outcome IN ('success', 'denied', 'error')),
+            reason_code TEXT NOT NULL,
+            actor_user_id TEXT,
+            tenant_id TEXT,
+            target_resource_type TEXT,
+            target_resource_id TEXT,
+            correlation_id TEXT NOT NULL,
+            details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_security_audit_tenant_time
+            ON security_audit_events (tenant_id, created_at DESC);
+        """
+    )
+
+    # Seed standard roles & permissions idempotently.
+    cur.execute(
+        """
+        INSERT INTO roles (role_name, description) VALUES
+            ('tenant_admin', 'Tenant administration, memberships, roles, ACLs, audit'),
+            ('document_manager', 'Ingest, update, and manage authorized documents and ACLs'),
+            ('knowledge_reader', 'Query and read authorized documents and citations'),
+            ('auditor', 'Read tenant security audit events without raw document access')
+        ON CONFLICT (role_name) DO NOTHING;
+
+        INSERT INTO permissions (permission_name, description) VALUES
+            ('query:execute', 'Execute RAG queries'),
+            ('document:read', 'Read authorized document content and citations'),
+            ('document:ingest', 'Ingest new documents'),
+            ('document:update', 'Update document metadata'),
+            ('document:delete', 'Delete documents'),
+            ('document:acl:manage', 'Manage document ACL grants'),
+            ('tenant:membership:manage', 'Manage tenant memberships'),
+            ('tenant:role:assign', 'Assign tenant-scoped roles'),
+            ('audit:read', 'Read tenant security audit logs')
+        ON CONFLICT (permission_name) DO NOTHING;
+
+        INSERT INTO role_permissions (role_name, permission_name) VALUES
+            ('tenant_admin', 'document:acl:manage'),
+            ('tenant_admin', 'document:ingest'),
+            ('tenant_admin', 'document:update'),
+            ('tenant_admin', 'document:delete'),
+            ('tenant_admin', 'tenant:membership:manage'),
+            ('tenant_admin', 'tenant:role:assign'),
+            ('tenant_admin', 'audit:read'),
+            ('document_manager', 'document:read'),
+            ('document_manager', 'document:ingest'),
+            ('document_manager', 'document:update'),
+            ('document_manager', 'document:acl:manage'),
+            ('document_manager', 'query:execute'),
+            ('knowledge_reader', 'query:execute'),
+            ('knowledge_reader', 'document:read'),
+            ('auditor', 'audit:read')
+        ON CONFLICT DO NOTHING;
+        """
+    )
+
+    # Helper function enforcing tenant match + document ACLs with deny precedence.
+    # Uses transaction-local settings `app.tenant_id`, `app.user_id`, `app.group_ids`.
+    # Fails closed (returns FALSE) whenever `app.tenant_id` or `app.user_id` is absent.
+    cur.execute(
+        """
+        CREATE OR REPLACE FUNCTION app_doc_read_allowed(
+            p_tenant_id TEXT,
+            p_document_id UUID,
+            p_document_version INTEGER
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+            v_groups TEXT[] := string_to_array(COALESCE(current_setting('app.group_ids', TRUE), ''), ',');
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL THEN
+                RETURN FALSE;
+            END IF;
+            IF p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            RETURN EXISTS (
+                SELECT 1
+                FROM document_acls a
+                WHERE a.tenant_id = p_tenant_id
+                  AND a.document_id = p_document_id
+                  AND a.document_version = p_document_version
+                  AND a.permission = 'read'
+                  AND a.effect = 'allow'
+                  AND (
+                      a.principal_type = 'tenant_wide'
+                      OR (a.principal_type = 'user' AND a.principal_id = v_user)
+                      OR (a.principal_type = 'group' AND a.principal_id = ANY(v_groups))
+                  )
+            ) AND NOT EXISTS (
+                SELECT 1
+                FROM document_acls d
+                WHERE d.tenant_id = p_tenant_id
+                  AND d.document_id = p_document_id
+                  AND d.document_version = p_document_version
+                  AND d.permission = 'read'
+                  AND d.effect = 'deny'
+                  AND (
+                      (d.principal_type = 'user' AND d.principal_id = v_user)
+                      OR (d.principal_type = 'group' AND d.principal_id = ANY(v_groups))
+                  )
+            );
+        END;
+        $$ LANGUAGE plpgsql STABLE;
+        """
+    )
+
+    # Enable Row-Level Security on tenant-sensitive tables (fail-closed policies!).
+    # Note: table owner bypasses RLS unless FORCE ROW LEVEL SECURITY is set;
+    # restricted `rag_runtime` role is created with NOBYPASSRLS and tested directly.
+    cur.execute(
+        """
+        ALTER TABLE documents ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE document_pages ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE document_acls ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE security_audit_events ENABLE ROW LEVEL SECURITY;
+
+        DROP POLICY IF EXISTS p_documents_select ON documents;
+        CREATE POLICY p_documents_select ON documents
+            FOR SELECT USING (app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_documents_insert ON documents;
+        CREATE POLICY p_documents_insert ON documents
+            FOR INSERT WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_documents_update ON documents;
+        CREATE POLICY p_documents_update ON documents
+            FOR UPDATE USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_documents_delete ON documents;
+        CREATE POLICY p_documents_delete ON documents
+            FOR DELETE USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_pages_select ON document_pages;
+        CREATE POLICY p_pages_select ON document_pages
+            FOR SELECT USING (app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_pages_write ON document_pages;
+        CREATE POLICY p_pages_write ON document_pages
+            FOR ALL USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_chunks_select ON chunks;
+        CREATE POLICY p_chunks_select ON chunks
+            FOR SELECT USING (app_doc_read_allowed(tenant_id, document_id, document_version));
+
+        DROP POLICY IF EXISTS p_chunks_write ON chunks;
+        CREATE POLICY p_chunks_write ON chunks
+            FOR ALL USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_acls_tenant ON document_acls;
+        CREATE POLICY p_acls_tenant ON document_acls
+            FOR ALL USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''))
+            WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_audit_select ON security_audit_events;
+        CREATE POLICY p_audit_select ON security_audit_events
+            FOR SELECT USING (tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), ''));
+
+        DROP POLICY IF EXISTS p_audit_insert ON security_audit_events;
+        CREATE POLICY p_audit_insert ON security_audit_events
+            FOR INSERT WITH CHECK (TRUE);
+        """
+    )
+
+    # Ensure restricted non-superuser role `rag_runtime` exists (idempotent).
+    cur.execute(
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rag_runtime') THEN
+                CREATE ROLE rag_runtime NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+            END IF;
+        END $$;
+        """
+    )
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+    cur.execute(f'GRANT USAGE ON SCHEMA "{schema_name}" TO rag_runtime;')
+    cur.execute(
+        f'GRANT SELECT, INSERT, UPDATE, DELETE ON '
+        f'"{schema_name}".documents, "{schema_name}".document_pages, '
+        f'"{schema_name}".chunks, "{schema_name}".corpus_revisions, '
+        f'"{schema_name}".document_acls TO rag_runtime;'
+    )
+    cur.execute(
+        f'GRANT SELECT ON '
+        f'"{schema_name}".tenants, "{schema_name}".users, '
+        f'"{schema_name}".external_identities, "{schema_name}".tenant_memberships, '
+        f'"{schema_name}".roles, "{schema_name}".permissions, '
+        f'"{schema_name}".role_permissions, "{schema_name}".membership_roles, '
+        f'"{schema_name}".groups, "{schema_name}".group_memberships TO rag_runtime;'
+    )
+    # Append-oriented audit log permissions for runtime role (NO UPDATE / NO DELETE!).
+    cur.execute(
+        f'GRANT SELECT, INSERT ON "{schema_name}".security_audit_events TO rag_runtime;'
+    )
+    cur.execute(
+        f'GRANT EXECUTE ON FUNCTION "{schema_name}".app_doc_read_allowed(TEXT, UUID, INTEGER) TO rag_runtime;'
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -572,6 +893,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("006_phase_2_1_integrity")
         if "007_phase_3_1_corpus_revisions" not in report.applied_migrations:
             pending.append("007_phase_3_1_corpus_revisions")
+        if "008_phase_6_security_and_rls" not in report.applied_migrations:
+            pending.append("008_phase_6_security_and_rls")
         return pending
 
     applied_now: list[str] = []
@@ -589,6 +912,7 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             tables = _existing_tables(cur)
             if "documents" not in tables:
                 cur.execute(SCHEMA_PATH.read_text(encoding="utf-8"))
+                _apply_008_phase_6_security_and_rls(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -614,6 +938,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "007_phase_3_1_corpus_revisions",
                         "Transactional corpus revision table and triggers for BM25 cache invalidation",
+                    ),
+                    (
+                        "008_phase_6_security_and_rls",
+                        "Phase 6 users, tenants, RBAC, document ACLs, audit log, and PostgreSQL RLS",
                     ),
                 ):
                     cur.execute(
@@ -712,6 +1040,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("007_phase_3_1_corpus_revisions")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("008_phase_6_security_and_rls",),
+                )
+                if cur.fetchone() is None:
+                    _apply_008_phase_6_security_and_rls(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "008_phase_6_security_and_rls",
+                            "Phase 6 users, tenants, RBAC, document ACLs, audit log, and PostgreSQL RLS",
+                        ),
+                    )
+                    applied_now.append("008_phase_6_security_and_rls")
     return applied_now
 
 
