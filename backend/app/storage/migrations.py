@@ -1846,6 +1846,136 @@ def _apply_014_phase_8_1_exact_job_ownership(cur: Any) -> None:
     )
 
 
+def _apply_015_phase_9_trusted_doc_claims(cur: Any) -> None:
+    """Phase 9 Milestone 0.1: bind initial ownership to the exact PostgreSQL INSERT transaction.
+
+    Prevents a restricted runtime role from forging ownership by manually updating
+    `ingestion_jobs.document_id` to point at an existing ACL-empty document:
+    1. Adds `created_tx BIGINT` to `document_ingestion_claims` and allows NULL `creator_user_id`
+       (never fabricates historical creator identities).
+    2. Adds a `SECURITY DEFINER` `AFTER INSERT ON documents` trigger that records the genuine
+       `(tenant_id, document_id, document_version, creator_user_id, created_tx)` automatically.
+    3. Restricts `grant_initial_document_owner_acl()` so it succeeds ONLY inside the exact
+       PostgreSQL transaction (`txid_current()`) that inserted the document row!
+    """
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+
+    cur.execute(
+        """
+        ALTER TABLE document_ingestion_claims
+            ALTER COLUMN creator_user_id DROP NOT NULL,
+            ADD COLUMN IF NOT EXISTS created_tx BIGINT;
+        """
+    )
+
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".trg_record_document_creation_claim()
+        RETURNS TRIGGER AS $$
+        DECLARE
+            v_user TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+        BEGIN
+            INSERT INTO "{schema_name}".document_ingestion_claims (
+                tenant_id, document_id, document_version, creator_user_id, created_tx
+            )
+            VALUES (NEW.tenant_id, NEW.document_id, NEW.document_version, v_user, txid_current())
+            ON CONFLICT (tenant_id, document_id, document_version) DO NOTHING;
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = "{schema_name}", pg_catalog;
+
+        DROP TRIGGER IF EXISTS trg_documents_creation_claim ON documents;
+        CREATE TRIGGER trg_documents_creation_claim
+            AFTER INSERT ON documents
+            FOR EACH ROW
+            EXECUTE FUNCTION "{schema_name}".trg_record_document_creation_claim();
+        """
+    )
+
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".grant_initial_document_owner_acl(
+            p_tenant_id TEXT,
+            p_document_id UUID,
+            p_document_version INTEGER,
+            p_job_id UUID
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+            v_claim_user TEXT;
+            v_claim_tx BIGINT;
+            v_job_ok BOOLEAN := FALSE;
+            v_existing_acl INTEGER := 0;
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL OR p_job_id IS NULL THEN
+                RETURN FALSE;
+            END IF;
+            IF p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            IF NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:ingest')
+               OR NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:read') THEN
+                RETURN FALSE;
+            END IF;
+
+            -- Require genuine server-recorded creation claim from THIS exact transaction!
+            SELECT c.creator_user_id, c.created_tx
+              INTO v_claim_user, v_claim_tx
+            FROM "{schema_name}".document_ingestion_claims c
+            WHERE c.tenant_id = p_tenant_id
+              AND c.document_id = p_document_id
+              AND c.document_version = p_document_version
+            FOR UPDATE;
+
+            IF NOT FOUND OR v_claim_user IS DISTINCT FROM v_user OR v_claim_tx IS DISTINCT FROM txid_current() THEN
+                RETURN FALSE;
+            END IF;
+
+            SELECT EXISTS (
+                SELECT 1 FROM "{schema_name}".ingestion_jobs j
+                WHERE j.job_id = p_job_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.user_id = v_user
+                  AND j.status = 'processing'
+                  AND j.document_id = p_document_id
+                  AND j.document_version = p_document_version
+            ) INTO v_job_ok;
+            IF NOT v_job_ok THEN
+                RETURN FALSE;
+            END IF;
+
+            SELECT COUNT(*) INTO v_existing_acl
+            FROM "{schema_name}".document_acls
+            WHERE tenant_id = p_tenant_id
+              AND document_id = p_document_id
+              AND document_version = p_document_version;
+            IF v_existing_acl > 0 THEN
+                RETURN FALSE;
+            END IF;
+
+            UPDATE "{schema_name}".document_ingestion_claims
+               SET ingestion_job_id = p_job_id
+             WHERE tenant_id = p_tenant_id
+               AND document_id = p_document_id
+               AND document_version = p_document_version;
+
+            INSERT INTO "{schema_name}".document_acls (
+                tenant_id, document_id, document_version,
+                principal_type, principal_id, permission, effect
+            )
+            VALUES (p_tenant_id, p_document_id, p_document_version, 'user', v_user, 'read', 'allow');
+            RETURN TRUE;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = "{schema_name}", pg_catalog;
+
+        REVOKE ALL ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER, UUID) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER, UUID) TO rag_runtime;
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -1879,6 +2009,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("013_phase_8_ownership_closure")
         if "014_phase_8_1_exact_job_ownership" not in report.applied_migrations:
             pending.append("014_phase_8_1_exact_job_ownership")
+        if "015_phase_9_trusted_doc_claims" not in report.applied_migrations:
+            pending.append("015_phase_9_trusted_doc_claims")
         return pending
 
     applied_now: list[str] = []
@@ -1903,6 +2035,7 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                 _apply_012_phase_7_1_application_security_hardening(cur)
                 _apply_013_phase_8_ownership_closure(cur)
                 _apply_014_phase_8_1_exact_job_ownership(cur)
+                _apply_015_phase_9_trusted_doc_claims(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -1956,6 +2089,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "014_phase_8_1_exact_job_ownership",
                         "Phase 8.1 exact job.document_id/version binding for initial owner ACL grant",
+                    ),
+                    (
+                        "015_phase_9_trusted_doc_claims",
+                        "Phase 9 AFTER INSERT trigger binding initial ownership to creation transaction",
                     ),
                 ):
                     cur.execute(
@@ -2159,6 +2296,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("014_phase_8_1_exact_job_ownership")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("015_phase_9_trusted_doc_claims",),
+                )
+                if cur.fetchone() is None:
+                    _apply_015_phase_9_trusted_doc_claims(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "015_phase_9_trusted_doc_claims",
+                            "Phase 9 AFTER INSERT trigger binding initial ownership to creation transaction",
+                        ),
+                    )
+                    applied_now.append("015_phase_9_trusted_doc_claims")
     return applied_now
 
 

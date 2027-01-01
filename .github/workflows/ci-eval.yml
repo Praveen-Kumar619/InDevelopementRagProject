@@ -35,6 +35,33 @@ jobs:
             --config B_hybrid_rerank_rag \
             --require-ragas faithfulness context_recall
 
+  frontend-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm --prefix frontend ci
+      - name: TypeScript typecheck
+        run: npm --prefix frontend run typecheck
+      - name: Production Vite build
+        run: npm --prefix frontend run build
+
+  docker-config-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Docker Compose configuration
+        env:
+          POSTGRES_DB: rag_db
+          POSTGRES_USER: rag_user
+          POSTGRES_PASSWORD: ci-placeholder-password
+        run: docker compose --profile app config -q
+
   real-model-regression:
     # Restricted to manual trusted dispatch so untrusted PR code never runs on self-hosted runners.
     if: github.event_name == 'workflow_dispatch'

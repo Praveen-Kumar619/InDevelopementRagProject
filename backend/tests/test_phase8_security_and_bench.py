@@ -115,7 +115,7 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
             )
             assert cur.fetchone()[0] is False
 
-        # 3. Valid creator with active processing job BOUND to THIS exact (doc_id, version) succeeds!
+        # 3. Even creator with a bound job in a LATER transaction CANNOT claim an already-committed doc!
         real_job = str(uuid.uuid4())
         with admin_conn.transaction():
             with admin_conn.cursor() as cur:
@@ -129,7 +129,15 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
                 "SELECT grant_initial_document_owner_acl('t-a', %s::uuid, 1, %s::uuid);",
                 (r.document_id, real_job),
             )
-            assert cur.fetchone()[0] is True
+            assert cur.fetchone()[0] is False
+
+        # 3b. Direct modification of `document_ingestion_claims` by `rag_runtime` is DENIED!
+        import psycopg
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            with rls_transaction(rt_conn, ctx_attacker) as cur:
+                cur.execute(
+                    "UPDATE document_ingestion_claims SET creator_user_id = 'u-attacker' WHERE tenant_id = 't-a';"
+                )
 
         # 4. Cross-tenant claim ALWAYS fails!
         with rls_transaction(rt_conn, ctx_b) as cur:
@@ -139,7 +147,7 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
             )
             assert cur.fetchone()[0] is False
 
-        # 5. Revoke creator's ACL down to 0 rows -> attacker STILL CANNOT re-claim even with bound job!
+        # 5. Revoke ACL down to 0 rows -> attacker STILL CANNOT re-claim even with bound job!
         sec.revoke_document_acl(
             tenant_id="t-a",
             document_id=r.document_id,
@@ -161,6 +169,27 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
                 (r.document_id, atk_job),
             )
             assert cur.fetchone()[0] is False
+
+        # 6. Genuine SAME-transaction document creation + bound job + grant SUCCEEDS!
+        new_doc_path = tmp_path / "owned_live.txt"
+        new_doc_path.write_text("Live Owned Doc\nQuarterly target is 99 units.\n", encoding="utf-8")
+        live_job = str(uuid.uuid4())
+        with rls_transaction(rt_conn, ctx_creator) as cur:
+            cur.execute(
+                "INSERT INTO ingestion_jobs (job_id, tenant_id, user_id, filename, file_format, retrieval_profile, status) "
+                "VALUES (%s, 't-a', 'u-creator', 'owned_live.txt', 'txt', 'default', 'processing');",
+                (live_job,),
+            )
+            r_live = PgVectorStore(rt_conn).ingest_file(new_doc_path, embedder, tenant_id="t-a", retrieval_profile="default")
+            cur.execute(
+                "UPDATE ingestion_jobs SET document_id = %s, document_version = %s WHERE job_id = %s;",
+                (r_live.document_id, r_live.document_version, live_job),
+            )
+            cur.execute(
+                "SELECT grant_initial_document_owner_acl('t-a', %s::uuid, %s, %s::uuid);",
+                (r_live.document_id, r_live.document_version, live_job),
+            )
+            assert cur.fetchone()[0] is True
     finally:
         if rt_conn is not None:
             rt_conn.close()

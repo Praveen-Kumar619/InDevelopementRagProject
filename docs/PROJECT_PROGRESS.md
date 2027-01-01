@@ -201,6 +201,11 @@
 - **Corrected 50-Doc Benchmark (`docs/phase8_1_bench/phase8_benchmark_results.json`):** PostgreSQL-verified counts (`50` docs, `150` pages, `150` embeddings, `0` failed, `52.75 s` incl. cold load / `~378 docs/min` warm); retrieval ablation `bm25` `MRR@10=0.9242` (`9.72 ms`), `dense` `0.6442` (`64.87 ms`), `hybrid` `0.8470` (`69.72 ms`), `hybrid_rerank` `0.9242` (`532.09 ms`). Original faulty `docs/phase8_bench/` artifact preserved unchanged.
 - **Dashboard & Frontend:** Exposed `phase8_1_benchmark` in `evaluations.py` + `EvaluationsPage`; `typecheck` & `build` **PASS** (`299.74 kB`). See `docs/PHASE8_1_CHECKPOINT.md`.
 
+## Completed Phase 9 (Final Security Closure, Dockerization, CI/CD & Local Production Readiness)
+- **Migration `015_phase_9_trusted_doc_claims`:** Added `SECURITY DEFINER` `AFTER INSERT ON documents` trigger recording `(creator_user_id, created_tx = txid_current())` in `document_ingestion_claims`; `grant_initial_document_owner_acl()` now requires same-transaction creation (`created_tx = txid_current()`), closing the runtime `ingestion_jobs` forgery loophole.
+- **Dockerization & Compose:** Added non-root `backend/Dockerfile`, multi-stage Nginx `frontend/Dockerfile` + `nginx.conf`, extended `docker-compose.yml` (`profiles: ["app"]`, preserving `pgdata`, host Ollama via `host.docker.internal:11434`), and `scripts/backup_postgres.ps1`.
+- **CI/CD:** Extended `.github/workflows/ci-eval.yml` with `frontend-checks` and `docker-config-validate` on free GitHub-hosted runners. See `docs/PHASE9_CHECKPOINT.md` and `docs/LOCAL_DEPLOYMENT_GUIDE.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 
