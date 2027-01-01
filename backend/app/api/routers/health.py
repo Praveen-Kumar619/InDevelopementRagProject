@@ -57,5 +57,8 @@ def health_ready(container: AppContainer = Depends(get_container)) -> dict[str, 
         "latest_migration": latest_migration,
         "ollama_available": ollama_ok,
         "local_dev_auth_enabled": container.settings.local_dev_auth_enabled,
+        "execution_profile": container.settings.execution_profile,
+        "llm_grounding_enabled": container.settings.enable_llm_grounding_check,
+        "llm_grading_enabled": container.settings.enable_llm_evidence_grading,
     }
 

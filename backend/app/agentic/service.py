@@ -96,6 +96,7 @@ class AgenticRAGService:
         retrieval_profile: str | None = None,
         thread_id: str | None = None,
         commit_history: bool = True,
+        history_override: list[ConversationTurn] | None = None,
     ) -> AgenticRAGResult:
         """Execute one stateful Agentic RAG turn within a trusted tenant/profile scope."""
         if not isinstance(query, str) or not query.strip():
@@ -117,8 +118,11 @@ class AgenticRAGService:
 
         # Serialize concurrent turns on the same conversation thread cleanly.
         with thread_lock:
-            with self._lock:
-                history = list(self._conversations.get(ckpt_key, []))
+            if history_override is not None:
+                history = list(history_override)
+            else:
+                with self._lock:
+                    history = list(self._conversations.get(ckpt_key, []))
             history = history[-self.config.max_history_turns :] if self.config.max_history_turns > 0 else []
 
             # Explicitly reset ALL per-request working state so stale fields never leak!

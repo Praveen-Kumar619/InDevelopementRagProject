@@ -65,7 +65,12 @@ def _run_ingestion_job(
 
     conn = container.open_runtime_connection()
     try:
-        with rls_transaction(conn, ctx) as cur:
+        # Revalidate uploader identity, tenant membership & ingest permission before work starts!
+        sec_repo = SecurityRepository(conn)
+        fresh_ctx = sec_repo.refresh_security_context(ctx)
+        fresh_ctx.require_permission(Permission.DOCUMENT_INGEST, action="document:ingest")
+
+        with rls_transaction(conn, fresh_ctx) as cur:
             cur.execute(
                 "UPDATE ingestion_jobs SET status = 'processing', updated_at = NOW() WHERE job_id = %s;",
                 (job_id,),
@@ -73,27 +78,21 @@ def _run_ingestion_job(
         store = PgVectorStore(conn)
         embedder = container.get_embedder()
         # Use transaction-local RLS context so restricted runtime login can insert under tenant!
-        with rls_transaction(conn, ctx):
+        with rls_transaction(conn, fresh_ctx):
             res = store.ingest_file(
                 file_path,
                 embedder,
-                tenant_id=ctx.tenant_id,
+                tenant_id=fresh_ctx.tenant_id,
                 retrieval_profile=retrieval_profile,
             )
-        if grant_owner_read and ctx.has_permission(Permission.DOCUMENT_READ):
-            sec = SecurityRepository(conn)
-            with rls_transaction(conn, ctx):
-                sec.set_document_acl_authorized(
-                    ctx,
-                    tenant_id=ctx.tenant_id,
-                    document_id=res.document_id,
-                    document_version=res.document_version,
-                    principal_type="user",
-                    principal_id=ctx.user_id,
-                    effect="allow",
-                    permission="read",
+        if grant_owner_read and fresh_ctx.has_permission(Permission.DOCUMENT_READ):
+            # Safe initial owner ACL: PostgreSQL function strictly refuses if ANY ACL row exists!
+            with rls_transaction(conn, fresh_ctx) as cur:
+                cur.execute(
+                    "SELECT grant_initial_document_owner_acl(%s, %s::uuid, %s);",
+                    (fresh_ctx.tenant_id, res.document_id, res.document_version),
                 )
-        with rls_transaction(conn, ctx) as cur:
+        with rls_transaction(conn, fresh_ctx) as cur:
             cur.execute(
                 """
                 UPDATE ingestion_jobs
@@ -102,15 +101,15 @@ def _run_ingestion_job(
                 """,
                 (res.document_id, res.document_version, job_id),
             )
-        SecurityRepository(conn).audit.record(
+        sec_repo.audit.record(
             event_type="document.ingested",
             outcome="success",
             reason_code=res.status,
-            actor_user_id=ctx.user_id,
-            tenant_id=ctx.tenant_id,
+            actor_user_id=fresh_ctx.user_id,
+            tenant_id=fresh_ctx.tenant_id,
             target_resource_type="document",
             target_resource_id=f"{res.document_id}:v{res.document_version}",
-            correlation_id=ctx.correlation_id,
+            correlation_id=fresh_ctx.correlation_id,
         )
     except Exception as exc:
         with rls_transaction(conn, ctx) as cur:

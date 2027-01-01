@@ -31,6 +31,48 @@ export const DocumentsPage: React.FC = () => {
     loadDocs();
   }, [loadDocs]);
 
+  // Clear job/doc state on workspace switch to prevent cross-tenant UI bleed.
+  useEffect(() => {
+    setJobs([]);
+    setDocs([]);
+    setError(null);
+  }, [session?.active_tenant_id]);
+
+  // Bounded continuous polling until every active ingestion job reaches a terminal state.
+  useEffect(() => {
+    if (!session) return;
+    const active = jobs.filter((j) => j.status === "queued" || j.status === "processing");
+    if (active.length === 0) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      let anyDone = false;
+      const updates = await Promise.all(
+        active.map(async (j) => {
+          try {
+            const u = await apiRequest<IngestionJobOut>(
+              `/api/v1/ingestion/jobs/${j.job_id}`,
+              {},
+              session.access_token,
+              session.active_tenant_id
+            );
+            if (u.status === "completed") anyDone = true;
+            return u;
+          } catch {
+            return j;
+          }
+        })
+      );
+      if (cancelled) return;
+      const byId = new Map(updates.map((u) => [u.job_id, u]));
+      setJobs((prev) => prev.map((j) => byId.get(j.job_id) || j));
+      if (anyDone) loadDocs();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [jobs, session, loadDocs]);
+
   const onUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!session || !e.target.files?.length) return;
     const file = e.target.files[0];
@@ -47,20 +89,6 @@ export const DocumentsPage: React.FC = () => {
         session.active_tenant_id
       );
       setJobs((prev) => [job, ...prev]);
-      setTimeout(async () => {
-        try {
-          const updated = await apiRequest<IngestionJobOut>(
-            `/api/v1/ingestion/jobs/${job.job_id}`,
-            {},
-            session.access_token,
-            session.active_tenant_id
-          );
-          setJobs((prev) => prev.map((j) => (j.job_id === updated.job_id ? updated : j)));
-          loadDocs();
-        } catch {
-          /* ignore polling error */
-        }
-      }, 2500);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Upload failed.");
     } finally {

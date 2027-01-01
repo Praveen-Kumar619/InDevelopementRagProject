@@ -123,6 +123,78 @@ def provision_runtime_login(
             )
 
 
+def _provision_scoped_login(
+    admin_conn: Any, *, base_role: str, role_name: str, password: str, schema_name: str | None = None
+) -> None:
+    if not _SAFE_ROLE_RE.match(role_name):
+        raise ValueError(f"Unsafe PostgreSQL role name: {role_name!r}")
+    if len(password) < 8:
+        raise ValueError("Login password must be at least 8 characters.")
+    with admin_conn.transaction():
+        with admin_conn.cursor() as cur:
+            from psycopg import sql
+
+            cur.execute("SELECT current_schema();")
+            target_schema = schema_name or str(cur.fetchone()[0])
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s;", (role_name,))
+            if cur.fetchone() is None:
+                stmt = sql.SQL(
+                    "CREATE ROLE {role} LOGIN PASSWORD {pw} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;"
+                ).format(role=sql.Identifier(role_name), pw=sql.Literal(password))
+            else:
+                stmt = sql.SQL(
+                    "ALTER ROLE {role} LOGIN PASSWORD {pw} "
+                    "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT;"
+                ).format(role=sql.Identifier(role_name), pw=sql.Literal(password))
+            cur.execute(stmt)
+            cur.execute(
+                sql.SQL("GRANT {base} TO {role};").format(
+                    base=sql.Identifier(base_role), role=sql.Identifier(role_name)
+                )
+            )
+            cur.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {sch} TO {role};").format(
+                    sch=sql.Identifier(target_schema), role=sql.Identifier(role_name)
+                )
+            )
+
+
+def provision_auth_login(
+    admin_conn: Any, *, role_name: str, password: str, schema_name: str | None = None
+) -> None:
+    """Bootstrap-only helper creating a restricted LOGIN role inheriting `rag_auth`."""
+    _provision_scoped_login(
+        admin_conn, base_role="rag_auth", role_name=role_name, password=password, schema_name=schema_name
+    )
+
+
+def provision_admin_login(
+    admin_conn: Any, *, role_name: str, password: str, schema_name: str | None = None
+) -> None:
+    """Bootstrap-only helper creating a restricted LOGIN role inheriting `rag_admin`."""
+    _provision_scoped_login(
+        admin_conn, base_role="rag_admin", role_name=role_name, password=password, schema_name=schema_name
+    )
+
+
+def verify_restricted_auth_connection(conn: Any) -> dict[str, Any]:
+    """Fail closed if an auth DB connection is over-privileged or can read protected docs."""
+    props = verify_restricted_runtime_connection(conn)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT has_table_privilege(current_user, 'documents', 'SELECT'), "
+            "has_table_privilege(current_user, 'chunks', 'SELECT');"
+        )
+        can_docs, can_chunks = cur.fetchone()
+        if can_docs or can_chunks:
+            raise AuthorizationError(
+                f"Auth role '{props['current_user']}' must NOT have SELECT on documents/chunks."
+            )
+    props["can_read_documents"] = False
+    return props
+
+
 @contextlib.contextmanager
 def rls_transaction(conn: Any, ctx: SecurityContext) -> Iterator[Any]:
     """Open a transaction with transaction-local PostgreSQL RLS context (`SET LOCAL`).

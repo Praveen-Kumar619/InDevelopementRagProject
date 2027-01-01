@@ -623,6 +623,7 @@ class SecureAgenticRAGService:
         ctx: SecurityContext,
         retrieval_profile: str | None = None,
         thread_id: str | None = None,
+        history_override: list[dict[str, str]] | None = None,
     ) -> AgenticRAGResult:
         """Execute one authenticated LangGraph Agentic RAG turn."""
         fresh_ctx = self.security_repo.refresh_security_context(ctx)
@@ -649,6 +650,7 @@ class SecureAgenticRAGService:
                 retrieval_profile=profile,
                 thread_id=tid,
                 commit_history=False,
+                history_override=history_override,  # type: ignore[arg-type]
             )
         finally:
             _ACTIVE_SECURITY_CONTEXT.reset(token)

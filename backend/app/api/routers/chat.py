@@ -20,7 +20,7 @@ from app.api.schemas import (
     ProgressStep,
 )
 from app.security.context import Permission, SecurityContext
-from app.security.repository import rls_transaction
+from app.security.repository import SecurityRepository, rls_transaction
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -52,7 +52,10 @@ def chat_query(
     profile = (payload.retrieval_profile or container.settings.retrieval_profile).strip() or "default"
 
     conv_id = payload.conversation_id
+    prior_history: list[dict[str, str]] = []
     if conv_id:
+        sec_repo = SecurityRepository(conn)
+        allowed_now = sec_repo.resolve_authorized_document_versions(ctx)
         with rls_transaction(conn, ctx) as cur:
             cur.execute(
                 "SELECT conversation_id::text FROM conversations WHERE conversation_id = %s AND tenant_id = %s AND user_id = %s;",
@@ -60,6 +63,35 @@ def chat_query(
             )
             if cur.fetchone() is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
+            # Restore bounded authorized conversation history from PostgreSQL.
+            # Exclude any assistant answer whose influencing document versions were revoked!
+            cur.execute(
+                """
+                SELECT message_id::text, role, content, status
+                FROM conversation_messages
+                WHERE conversation_id = %s AND tenant_id = %s AND user_id = %s
+                ORDER BY created_at DESC
+                LIMIT 12;
+                """,
+                (conv_id, ctx.tenant_id, ctx.user_id),
+            )
+            recent_rows = list(reversed(cur.fetchall()))
+            for mid, role, content, m_status in recent_rows:
+                if role == "assistant":
+                    if m_status not in ("answered", "partial_answer"):
+                        continue
+                    cur.execute(
+                        """
+                        SELECT document_id::text, document_version
+                        FROM message_evidence_resources
+                        WHERE message_id = %s AND tenant_id = %s;
+                        """,
+                        (mid, ctx.tenant_id),
+                    )
+                    ev_res = {(str(r[0]), int(r[1])) for r in cur.fetchall()}
+                    if ev_res and not ev_res.issubset(allowed_now):
+                        continue
+                prior_history.append({"role": str(role), "content": str(content)[:300]})
     else:
         conv_id = str(uuid.uuid4())
         title = payload.query.strip()[:60] or "New Conversation"
@@ -84,6 +116,7 @@ def chat_query(
             ctx=ctx,
             retrieval_profile=profile,
             thread_id=conv_id,
+            history_override=prior_history,
         )
     finally:
         container.chat_semaphore.release()
@@ -193,6 +226,7 @@ def chat_query(
         latency_ms=float(res.total_ms),
         retrieval_attempts=int(res.retrieval_attempts),
         selected_mode=res.selected_mode,
+        execution_profile=container.settings.execution_profile,
         progress_steps=progress,
     )
 

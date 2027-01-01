@@ -29,7 +29,9 @@ class AppSettings:
     app_name: str = "Enterprise Agentic RAG Platform"
     api_prefix: str = "/api/v1"
     app_database_url: str = ""
-    auth_database_url: str = ""  # Optional narrowly scoped auth DB URL (password check only)
+    auth_database_url: str = ""  # Narrowly scoped `rag_auth` DB URL (password check only)
+    admin_database_url: str = ""  # Narrowly scoped `rag_admin` DB URL (RBAC/groups/ACLs only)
+    execution_profile: str = "fast_local"  # "fast_local" | "fully_verified"
     local_dev_auth_enabled: bool = False
     jwt_signing_secret: str = ""
     jwt_issuer: str = "rag-platform-local"
@@ -67,9 +69,16 @@ class AppSettings:
             if cors_raw
             else ("http://127.0.0.1:5173", "http://localhost:5173")
         )
+        exec_profile = os.environ.get("RAG_EXECUTION_PROFILE", "fast_local").strip().lower()
+        if exec_profile not in ("fast_local", "fully_verified"):
+            exec_profile = "fast_local"
+        llm_grading = _env_bool("RAG_ENABLE_LLM_GRADING", exec_profile == "fully_verified")
+        llm_grounding = _env_bool("RAG_ENABLE_LLM_GROUNDING", exec_profile == "fully_verified")
         return cls(
             app_database_url=app_db_url,
             auth_database_url=os.environ.get("AUTH_DATABASE_URL", "").strip(),
+            admin_database_url=os.environ.get("ADMIN_DATABASE_URL", "").strip(),
+            execution_profile=exec_profile,
             local_dev_auth_enabled=_env_bool("RAG_LOCAL_DEV_AUTH_ENABLED", False),
             jwt_signing_secret=os.environ.get("RAG_JWT_SIGNING_SECRET", "").strip(),
             jwt_issuer=os.environ.get("RAG_JWT_ISSUER", "rag-platform-local").strip(),
@@ -83,8 +92,8 @@ class AppSettings:
             ollama_model=os.environ.get("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL).strip(),
             ollama_cpu_only=_env_bool("OLLAMA_CPU", False),
             retrieval_profile=os.environ.get("RAG_DEFAULT_PROFILE", "default").strip(),
-            enable_llm_evidence_grading=_env_bool("RAG_ENABLE_LLM_GRADING", False),
-            enable_llm_grounding_check=_env_bool("RAG_ENABLE_LLM_GROUNDING", False),
+            enable_llm_evidence_grading=llm_grading,
+            enable_llm_grounding_check=llm_grounding,
             max_retrieval_rounds=int(os.environ.get("RAG_MAX_RETRIEVAL_ROUNDS", "2")),
             max_wall_clock_seconds=float(os.environ.get("RAG_MAX_WALL_CLOCK_SECONDS", "90.0")),
         )

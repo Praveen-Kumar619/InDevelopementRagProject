@@ -83,6 +83,7 @@ class ChatQueryResponse(BaseModel):
     latency_ms: float
     retrieval_attempts: int
     selected_mode: str
+    execution_profile: str = "fast_local"
     progress_steps: list[ProgressStep] = Field(default_factory=list)
 
 

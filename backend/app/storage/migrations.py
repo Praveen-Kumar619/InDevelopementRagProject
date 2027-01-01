@@ -1308,6 +1308,274 @@ def _apply_011_phase_7_conversations_and_jobs(cur: Any) -> None:
     )
 
 
+def _apply_012_phase_7_1_application_security_hardening(cur: Any) -> None:
+    """Phase 7.1 critical hardening for child-record RLS, role separation, and initial doc ownership.
+
+    Fixes:
+    1. Replaces tenant-only FOR ALL policies on `message_citations`, `message_evidence_resources`,
+       and `ingestion_jobs` with explicit operation-specific SELECT/INSERT/UPDATE/DELETE policies
+       bound to parent conversation/message ownership (or explicit admin/ingest permission for jobs).
+    2. Replaces FOR ALL policies on `conversations` and `conversation_messages` with explicit
+       operation-specific policies.
+    3. Adds narrowly scoped `rag_auth` (credential verification ONLY; NO document access) and
+       `rag_admin` (RBAC/group/ACL management ONLY; NO raw page/chunk access) NOLOGIN roles.
+    4. Adds safe SECURITY DEFINER `grant_initial_document_owner_acl()` allowing an authorized
+       uploader to receive initial read ACL ONLY on a genuinely new document version with ZERO
+       existing ACL rows.
+    """
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+
+    # 1. Explicit operation-specific owner RLS on conversation & child tables.
+    cur.execute(
+        f"""
+        -- conversations
+        DROP POLICY IF EXISTS p_conv_owner ON conversations;
+        DROP POLICY IF EXISTS p_conv_select ON conversations;
+        CREATE POLICY p_conv_select ON conversations
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+        DROP POLICY IF EXISTS p_conv_insert ON conversations;
+        CREATE POLICY p_conv_insert ON conversations
+            FOR INSERT WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+        DROP POLICY IF EXISTS p_conv_update ON conversations;
+        CREATE POLICY p_conv_update ON conversations
+            FOR UPDATE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            ) WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+        DROP POLICY IF EXISTS p_conv_delete ON conversations;
+        CREATE POLICY p_conv_delete ON conversations
+            FOR DELETE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+
+        -- conversation_messages (inherits parent conversation ownership)
+        DROP POLICY IF EXISTS p_conv_msg_owner ON conversation_messages;
+        DROP POLICY IF EXISTS p_conv_msg_select ON conversation_messages;
+        CREATE POLICY p_conv_msg_select ON conversation_messages
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversations c
+                    WHERE c.conversation_id = conversation_messages.conversation_id
+                      AND c.tenant_id = conversation_messages.tenant_id
+                      AND c.user_id = conversation_messages.user_id
+                )
+            );
+        DROP POLICY IF EXISTS p_conv_msg_insert ON conversation_messages;
+        CREATE POLICY p_conv_msg_insert ON conversation_messages
+            FOR INSERT WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversations c
+                    WHERE c.conversation_id = conversation_messages.conversation_id
+                      AND c.tenant_id = conversation_messages.tenant_id
+                      AND c.user_id = conversation_messages.user_id
+                )
+            );
+        DROP POLICY IF EXISTS p_conv_msg_delete ON conversation_messages;
+        CREATE POLICY p_conv_msg_delete ON conversation_messages
+            FOR DELETE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+            );
+
+        -- message_citations (strictly bound to parent message & conversation owner!)
+        DROP POLICY IF EXISTS p_msg_cit_tenant ON message_citations;
+        DROP POLICY IF EXISTS p_msg_cit_select ON message_citations;
+        CREATE POLICY p_msg_cit_select ON message_citations
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversation_messages m
+                    WHERE m.message_id = message_citations.message_id
+                      AND m.tenant_id = message_citations.tenant_id
+                      AND m.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                )
+            );
+        DROP POLICY IF EXISTS p_msg_cit_insert ON message_citations;
+        CREATE POLICY p_msg_cit_insert ON message_citations
+            FOR INSERT WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversation_messages m
+                    WHERE m.message_id = message_citations.message_id
+                      AND m.tenant_id = message_citations.tenant_id
+                      AND m.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                )
+            );
+        DROP POLICY IF EXISTS p_msg_cit_delete ON message_citations;
+        CREATE POLICY p_msg_cit_delete ON message_citations
+            FOR DELETE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversation_messages m
+                    WHERE m.message_id = message_citations.message_id
+                      AND m.tenant_id = message_citations.tenant_id
+                      AND m.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                )
+            );
+
+        -- message_evidence_resources (strictly bound to parent message owner!)
+        DROP POLICY IF EXISTS p_msg_ev_tenant ON message_evidence_resources;
+        DROP POLICY IF EXISTS p_msg_ev_select ON message_evidence_resources;
+        CREATE POLICY p_msg_ev_select ON message_evidence_resources
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversation_messages m
+                    WHERE m.message_id = message_evidence_resources.message_id
+                      AND m.tenant_id = message_evidence_resources.tenant_id
+                      AND m.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                )
+            );
+        DROP POLICY IF EXISTS p_msg_ev_insert ON message_evidence_resources;
+        CREATE POLICY p_msg_ev_insert ON message_evidence_resources
+            FOR INSERT WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND EXISTS (
+                    SELECT 1 FROM "{schema_name}".conversation_messages m
+                    WHERE m.message_id = message_evidence_resources.message_id
+                      AND m.tenant_id = message_evidence_resources.tenant_id
+                      AND m.user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                )
+            );
+
+        -- ingestion_jobs (owner OR explicit tenant admin/ingest permission)
+        DROP POLICY IF EXISTS p_ing_jobs_tenant ON ingestion_jobs;
+        DROP POLICY IF EXISTS p_ing_jobs_select ON ingestion_jobs;
+        CREATE POLICY p_ing_jobs_select ON ingestion_jobs
+            FOR SELECT USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND (
+                    user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                    OR "{schema_name}".app_has_permission(tenant_id, 'tenant:membership:manage')
+                )
+            );
+        DROP POLICY IF EXISTS p_ing_jobs_insert ON ingestion_jobs;
+        CREATE POLICY p_ing_jobs_insert ON ingestion_jobs
+            FOR INSERT WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                AND "{schema_name}".app_has_permission(tenant_id, 'document:ingest')
+            );
+        DROP POLICY IF EXISTS p_ing_jobs_update ON ingestion_jobs;
+        CREATE POLICY p_ing_jobs_update ON ingestion_jobs
+            FOR UPDATE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND (
+                    user_id = NULLIF(current_setting('app.user_id', TRUE), '')
+                    OR "{schema_name}".app_has_permission(tenant_id, 'tenant:membership:manage')
+                )
+            ) WITH CHECK (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+            );
+        DROP POLICY IF EXISTS p_ing_jobs_delete ON ingestion_jobs;
+        CREATE POLICY p_ing_jobs_delete ON ingestion_jobs
+            FOR DELETE USING (
+                tenant_id = NULLIF(current_setting('app.tenant_id', TRUE), '')
+                AND "{schema_name}".app_has_permission(tenant_id, 'document:delete')
+            );
+        """
+    )
+
+    # 2. Narrowly scoped `rag_auth` and `rag_admin` NOLOGIN roles (no superuser, no BYPASSRLS).
+    cur.execute(
+        """
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rag_auth') THEN
+                CREATE ROLE rag_auth NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'rag_admin') THEN
+                CREATE ROLE rag_admin NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+            END IF;
+        END $$;
+        """
+    )
+    cur.execute(f'GRANT USAGE ON SCHEMA "{schema_name}" TO rag_auth, rag_admin;')
+    # `rag_auth`: ONLY credential lookup + login audit INSERT (NO document/chunk/conversation access!)
+    cur.execute(
+        f'GRANT SELECT (user_id, email, password_hash, is_active) ON "{schema_name}".users TO rag_auth;'
+    )
+    cur.execute(f'GRANT INSERT ON "{schema_name}".security_audit_events TO rag_auth;')
+
+    # `rag_admin`: RBAC, membership, group, ACL & audit management (NO raw document_pages/chunks SELECT!)
+    cur.execute(
+        f'GRANT SELECT, INSERT, UPDATE, DELETE ON '
+        f'"{schema_name}".membership_roles, "{schema_name}".groups, '
+        f'"{schema_name}".group_memberships, "{schema_name}".tenant_memberships, '
+        f'"{schema_name}".document_acls TO rag_admin;'
+    )
+    cur.execute(
+        f'GRANT SELECT, INSERT, UPDATE ON "{schema_name}".users TO rag_admin;'
+    )
+    cur.execute(
+        f'GRANT SELECT ON "{schema_name}".tenants, "{schema_name}".roles, '
+        f'"{schema_name}".permissions, "{schema_name}".role_permissions TO rag_admin;'
+    )
+    cur.execute(
+        f'GRANT SELECT, INSERT ON "{schema_name}".security_audit_events TO rag_admin;'
+    )
+    cur.execute(
+        f'GRANT EXECUTE ON FUNCTION "{schema_name}".app_has_permission(TEXT, TEXT) TO rag_admin;'
+    )
+
+    # 3. Safe initial-document-owner ACL grant function (ONLY for newly created docs with 0 existing ACL rows).
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".grant_initial_document_owner_acl(
+            p_tenant_id TEXT,
+            p_document_id UUID,
+            p_document_version INTEGER
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+            v_existing INTEGER;
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL OR p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            IF NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:ingest')
+               OR NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:read') THEN
+                RETURN FALSE;
+            END IF;
+            SELECT COUNT(*) INTO v_existing
+            FROM "{schema_name}".document_acls
+            WHERE tenant_id = p_tenant_id
+              AND document_id = p_document_id
+              AND document_version = p_document_version;
+            IF v_existing > 0 THEN
+                RETURN FALSE;
+            END IF;
+            INSERT INTO "{schema_name}".document_acls (
+                tenant_id, document_id, document_version,
+                principal_type, principal_id, permission, effect
+            )
+            VALUES (p_tenant_id, p_document_id, p_document_version, 'user', v_user, 'read', 'allow');
+            RETURN TRUE;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = "{schema_name}", pg_catalog;
+
+        REVOKE ALL ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER) TO rag_runtime;
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -1335,6 +1603,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("010_phase_6_1_external_identities_pk")
         if "011_phase_7_conversations_and_jobs" not in report.applied_migrations:
             pending.append("011_phase_7_conversations_and_jobs")
+        if "012_phase_7_1_application_security_hardening" not in report.applied_migrations:
+            pending.append("012_phase_7_1_application_security_hardening")
         return pending
 
     applied_now: list[str] = []
@@ -1356,6 +1626,7 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                 _apply_009_phase_6_1_security_hardening(cur)
                 _apply_010_phase_6_1_external_identities_pk(cur)
                 _apply_011_phase_7_conversations_and_jobs(cur)
+                _apply_012_phase_7_1_application_security_hardening(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -1397,6 +1668,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "011_phase_7_conversations_and_jobs",
                         "Phase 7 persistent conversations, citations, evidence provenance, and ingestion jobs",
+                    ),
+                    (
+                        "012_phase_7_1_application_security_hardening",
+                        "Phase 7.1 child-record RLS, rag_auth/rag_admin roles, and initial doc owner function",
                     ),
                 ):
                     cur.execute(
@@ -1555,6 +1830,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("011_phase_7_conversations_and_jobs")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("012_phase_7_1_application_security_hardening",),
+                )
+                if cur.fetchone() is None:
+                    _apply_012_phase_7_1_application_security_hardening(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "012_phase_7_1_application_security_hardening",
+                            "Phase 7.1 child-record RLS, rag_auth/rag_admin roles, and initial doc owner function",
+                        ),
+                    )
+                    applied_now.append("012_phase_7_1_application_security_hardening")
     return applied_now
 
 

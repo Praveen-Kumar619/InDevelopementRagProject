@@ -34,14 +34,18 @@ export const ChatPage: React.FC = () => {
 
   useEffect(() => {
     if (!session || !conversationId) return;
+    const ctrl = new AbortController();
     apiRequest<{ messages: MessageOut[] }>(
       `/api/v1/conversations/${conversationId}`,
-      {},
+      { signal: ctrl.signal },
       session.access_token,
       session.active_tenant_id
     )
       .then((d) => setMessages(d.messages))
-      .catch((err) => setError(err.message));
+      .catch((err) => {
+        if (err?.name !== "AbortError") setError(err.message);
+      });
+    return () => ctrl.abort();
   }, [session, conversationId]);
 
   const openCitation = async (c: CitationOut) => {
@@ -254,7 +258,7 @@ export const ChatPage: React.FC = () => {
         {steps.length > 0 && (
           <div className="card">
             <div style={{ fontWeight: 600, marginBottom: 8, fontSize: 13 }}>
-              Workflow Trace (Operational Stages)
+              Completed Processing Steps
             </div>
             <div style={{ display: "grid", gap: 6, fontSize: 12 }}>
               {steps.map((s, i) => (

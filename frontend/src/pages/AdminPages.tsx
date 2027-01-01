@@ -71,13 +71,14 @@ export const EvaluationsPage: React.FC = () => {
   if (!data) return <div className="card">Loading real benchmark artifacts...</div>;
 
   const tier1 = data.phase5_historical?.tier1_retrieval || {};
+  const ragas = data.phase5_1_smoke?.metrics || {};
   return (
     <div style={{ display: "grid", gap: 16 }}>
       <div className="card">
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <strong>Evaluation & Regression Status</strong>
           <span className={`badge ${data.approved_modern_baseline_present ? "badge-ok" : "badge-warn"}`}>
-            {data.regression_gate_status}
+            {data.regression_gate_message || data.regression_gate_status}
           </span>
         </div>
         <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 6 }}>{data.historical_label}</div>
@@ -98,12 +99,38 @@ export const EvaluationsPage: React.FC = () => {
                     <div className="bar-track" style={{ marginTop: 4 }}><div className="bar-fill" style={{ width: `${stats.mrr_at_5 * 100}%` }} /></div>
                   )}
                 </td>
-                <td>{typeof stats.mean_latency_ms === "number" ? `${stats.mean_latency_ms.toFixed(1)} ms` : "—"}</td>
+                <td>{typeof stats.mean_latency_ms === "number" ? `${stats.mean_latency_ms.toFixed(2)} ms` : "—"}</td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+
+      {Object.keys(ragas).length > 0 && (
+        <div className="card">
+          <strong style={{ display: "block", marginBottom: 6 }}>
+            Phase 5.1 Smoke RAGAS Metrics (dataset: {data.phase5_1_smoke?.dataset_version})
+          </strong>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
+            Small-sample smoke run ({(data.phase5_1_smoke?.subset_ids || []).join(", ")}). Not a production-scale guarantee.
+          </div>
+          <table className="table">
+            <thead><tr><th>Metric</th><th>Mean</th><th>Evaluated / Applicable</th><th>Total</th><th>Failures</th><th>Coverage</th></tr></thead>
+            <tbody>
+              {Object.entries(ragas).map(([name, m]: [string, any]) => (
+                <tr key={name}>
+                  <td>{name}</td>
+                  <td>{typeof m.mean === "number" ? m.mean.toFixed(4) : "—"}</td>
+                  <td>{m.evaluated_count ?? "—"} / {m.applicable_count ?? "—"}</td>
+                  <td>{m.total_samples ?? "—"}</td>
+                  <td>{m.execution_failure_count ?? 0}</td>
+                  <td>{typeof m.coverage_rate === "number" ? `${(m.coverage_rate * 100).toFixed(0)}%` : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

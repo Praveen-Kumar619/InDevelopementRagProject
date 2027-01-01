@@ -179,6 +179,12 @@
 - **React + TypeScript + Vite Frontend (`frontend/`):** Built React 19 + TS 5.8 + Vite 6.4 enterprise app with in-memory Bearer auth, workspace switcher, dark/light theme, safe JSX rendering, and 8 views (`LoginPage`, `ChatPage`, `ConversationsPage`, `DocumentsPage`, `EvaluationsPage`, `UsersPage`, `PermissionsPage`, `AuditPage`). `npm run typecheck` and `npm run build` passed (`0` vulnerabilities, `296.38 kB` bundle).
 - **Phase 7 Verification:** `test_phase7_api.py` **2/2 PASSED**. See `docs/PHASE7_CHECKPOINT.md`, `docs/API_REFERENCE.md`, and `docs/APPLICATION_SETUP.md`.
 
+## Completed Phase 7.1 (Application Integration, Security Hardening & E2E Validation)
+- **Migration `012_phase_7_1_application_security_hardening`:** Replaced tenant-only `FOR ALL` RLS on `message_citations`, `message_evidence_resources`, and `ingestion_jobs` with explicit operation-specific parent-owner policies; added narrowly scoped `rag_auth` (credential check only, no document access) and `rag_admin` (RBAC/groups/ACLs only) roles; added safe `grant_initial_document_owner_acl()` (`SECURITY DEFINER`, refuses if any ACL row already exists).
+- **Persistent Conversation Memory & Profiles:** Added `history_override` on `AgenticRAGService.ask()` and `SecureAgenticRAGService.ask()`; `POST /api/v1/chat/query` restores bounded authorized history from PostgreSQL while excluding revoked assistant answers; added `RAG_EXECUTION_PROFILE` (`fast_local` / `fully_verified`).
+- **Evaluation Normalization & Frontend Polling:** Normalized real Phase 5 `tier1_retrieval_all_eval` fields and Phase 5.1 4-metric RAGAS summary with denominators + honest blocked baseline status in `evaluations.py` and `EvaluationsPage`; added continuous bounded job polling, `AbortController`, and workspace-switch cleanup.
+- **Verification:** `test_phase7_1_security.py` **2/2 PASSED** (3 independent restricted LOGIN roles, HTTP upload, child-record RLS, history restoration, eval normalization); frontend `typecheck` & `build` **PASS** (`298.23 kB`). See `docs/PHASE7_1_CHECKPOINT.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 

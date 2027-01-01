@@ -21,6 +21,7 @@ from app.security.context import Permission, SecurityContext, resolve_permission
 from app.security.exceptions import AuthenticationError, AuthorizationError
 from app.security.repository import (
     SecurityRepository,
+    verify_restricted_auth_connection,
     verify_restricted_runtime_connection,
 )
 from app.security.secure_rag import SecureAgenticRAGService, SecureHybridRetriever
@@ -67,12 +68,14 @@ class AppContainer:
         verify_db_on_init: bool = True,
         conn_factory: Any | None = None,
         auth_conn_factory: Any | None = None,
+        admin_conn_factory: Any | None = None,
     ) -> None:
         self.settings = settings
         self._embedder = embedder
         self._ollama_client = ollama_client
         self._conn_factory = conn_factory
         self._auth_conn_factory = auth_conn_factory
+        self._admin_conn_factory = admin_conn_factory
         self._lock = threading.Lock()
         self.login_limiter = LoginRateLimiter(
             max_attempts=settings.max_login_attempts_per_window,
@@ -116,13 +119,27 @@ class AppContainer:
         return conn
 
     def open_auth_connection(self) -> Any:
-        """Open a narrowly scoped connection for credential verification / user creation."""
+        """Open a narrowly scoped `rag_auth` connection for credential verification."""
         if self._auth_conn_factory is not None:
             return self._auth_conn_factory()
-        url = self.settings.auth_database_url or self.settings.app_database_url
+        url = self.settings.auth_database_url
         if not url:
-            raise AuthorizationError("No authentication database connection configured.")
-        return connect_pgvector(url)
+            raise AuthorizationError(
+                "AUTH_DATABASE_URL is required; refusing to fall back to privileged DATABASE_URL."
+            )
+        conn = connect_pgvector(url)
+        verify_restricted_auth_connection(conn)
+        return conn
+
+    def open_admin_connection(self) -> Any:
+        """Open a narrowly scoped `rag_admin` connection for RBAC/group/ACL mutations."""
+        if self._admin_conn_factory is not None:
+            return self._admin_conn_factory()
+        if not self.settings.admin_database_url:
+            return self.open_runtime_connection()
+        conn = connect_pgvector(self.settings.admin_database_url)
+        verify_restricted_runtime_connection(conn)
+        return conn
 
     def get_embedder(self) -> LocalEmbedder:
         if self._embedder is None:
