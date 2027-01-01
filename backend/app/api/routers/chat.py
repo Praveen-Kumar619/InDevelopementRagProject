@@ -53,6 +53,7 @@ def chat_query(
 
     conv_id = payload.conversation_id
     prior_history: list[dict[str, str]] = []
+    inherited_resources: set[tuple[str, int]] = set()
     if conv_id:
         sec_repo = SecurityRepository(conn)
         allowed_now = sec_repo.resolve_authorized_document_versions(ctx)
@@ -91,6 +92,7 @@ def chat_query(
                     ev_res = {(str(r[0]), int(r[1])) for r in cur.fetchall()}
                     if ev_res and not ev_res.issubset(allowed_now):
                         continue
+                    inherited_resources.update(ev_res)
                 prior_history.append({"role": str(role), "content": str(content)[:300]})
     else:
         conv_id = str(uuid.uuid4())
@@ -137,9 +139,22 @@ def chat_query(
         )
         for c in (res.citations or ())
     ]
-    influencing_resources = {
-        (r.document_id, int(r.document_version)) for r in (res.generation_context_evidence or ())
-    } | {(c.document_id, int(c.document_version)) for c in (res.citations or ())}
+    # Propagate historical provenance + current generation context + citations!
+    influencing_resources = (
+        {(r.document_id, int(r.document_version)) for r in (res.generation_context_evidence or ())}
+        | {(c.document_id, int(c.document_version)) for c in (res.citations or ())}
+        | inherited_resources
+    )
+
+    # Final pre-persistence authorization check across ALL current & inherited provenance!
+    final_answer_text = res.answer
+    final_status_val = res.status.value
+    if influencing_resources:
+        allowed_final = SecurityRepository(conn).resolve_authorized_document_versions(ctx)
+        if not influencing_resources.issubset(allowed_final):
+            final_answer_text = "I do not have enough authorized information to answer that question."
+            final_status_val = "insufficient_evidence"
+            citations_out = []
 
     # Persist user message + authorized assistant answer (suppressed answers are NOT saved with protected text!).
     with rls_transaction(conn, ctx) as cur:
@@ -163,8 +178,8 @@ def chat_query(
                 conv_id,
                 ctx.tenant_id,
                 ctx.user_id,
-                res.answer,
-                res.status.value,
+                final_answer_text,
+                final_status_val,
                 res.verification_status.value,
                 float(res.total_ms),
                 int(res.retrieval_attempts),
@@ -218,10 +233,10 @@ def chat_query(
     return ChatQueryResponse(
         conversation_id=conv_id,
         message_id=asst_msg_id,
-        answer=res.answer,
-        status=res.status.value,
+        answer=final_answer_text,
+        status=final_status_val,
         verification_status=res.verification_status.value,
-        abstained=bool(res.abstained),
+        abstained=(final_status_val == "insufficient_evidence"),
         citations=citations_out,
         latency_ms=float(res.total_ms),
         retrieval_attempts=int(res.retrieval_attempts),

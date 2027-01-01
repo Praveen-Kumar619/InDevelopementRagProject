@@ -86,12 +86,16 @@ def _run_ingestion_job(
                 retrieval_profile=retrieval_profile,
             )
         if grant_owner_read and fresh_ctx.has_permission(Permission.DOCUMENT_READ):
-            # Safe initial owner ACL: PostgreSQL function strictly refuses if ANY ACL row exists!
+            # Job-bound atomic initial owner ACL (013_phase_8_ownership_closure).
+            # Strictly refuses pre-existing docs, revoked docs, or other users' jobs!
             with rls_transaction(conn, fresh_ctx) as cur:
                 cur.execute(
-                    "SELECT grant_initial_document_owner_acl(%s, %s::uuid, %s);",
-                    (fresh_ctx.tenant_id, res.document_id, res.document_version),
+                    "SELECT grant_initial_document_owner_acl(%s, %s::uuid, %s, %s::uuid);",
+                    (fresh_ctx.tenant_id, res.document_id, res.document_version, job_id),
                 )
+                claimed = bool(cur.fetchone()[0])
+            if not claimed and getattr(res, "status", "") not in ("duplicate", "already_exists"):
+                raise RuntimeError("Initial document ownership claim was denied.")
         with rls_transaction(conn, fresh_ctx) as cur:
             cur.execute(
                 """

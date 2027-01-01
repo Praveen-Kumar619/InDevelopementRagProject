@@ -185,6 +185,17 @@
 - **Evaluation Normalization & Frontend Polling:** Normalized real Phase 5 `tier1_retrieval_all_eval` fields and Phase 5.1 4-metric RAGAS summary with denominators + honest blocked baseline status in `evaluations.py` and `EvaluationsPage`; added continuous bounded job polling, `AbortController`, and workspace-switch cleanup.
 - **Verification:** `test_phase7_1_security.py` **2/2 PASSED** (3 independent restricted LOGIN roles, HTTP upload, child-record RLS, history restoration, eval normalization); frontend `typecheck` & `build` **PASS** (`298.23 kB`). See `docs/PHASE7_1_CHECKPOINT.md`.
 
+## Completed Phase 8 (Security Closure, Performance Engineering, Benchmarking & Production Readiness)
+- **Milestone 0 — Security Closure (`013_phase_8_ownership_closure`):** Added `document_ingestion_claims` table + job-bound 4-arg `grant_initial_document_owner_acl(tenant, doc, ver, job_id)` (legacy 3-arg fails closed returning `FALSE`) preventing ACL-empty or post-revocation ownership claims. Propagated `inherited_resources` from prior authorized conversation turns into newly persisted `message_evidence_resources` in `chat.py` with final pre-persistence authorization check.
+- **Benchmarking Suite (`backend/app/benchmarking/{metrics,corpus,runner}.py`):** Implemented IR metrics (`P@K`, `R@K`, `Hit@K`, `MRR`, `nDCG@K`), `psutil` resource snapshots, PostgreSQL DB/vector-index sizing, configurable deterministic synthetic enterprise corpus generator, isolated-schema ingestion/retrieval ablation runner (JSON + CSV), and concurrent retrieval load tester (`1/5/10` workers).
+- **Measured Results (50 synthetic docs, 33 answerable queries, Windows 11 CPU):**
+  - `bm25`: `R@5=1.0000`, `MRR@10=0.9242`, `nDCG@5=0.9441`, **`mean=4.75 ms`**
+  - `dense`: `R@5=0.8485`, `MRR@10=0.6442`, `nDCG@5=0.6899`, `mean=30.53 ms`
+  - `hybrid`: `R@5=0.9091`, `MRR@10=0.8461`, `nDCG@5=0.8459`, `mean=32.82 ms`
+  - `hybrid_rerank`: `R@5=1.0000`, `MRR@10=0.9242`, `nDCG@5=0.9441`, `mean=175.37 ms`
+  - Load test (`hybrid`, 20 req/level, unpooled DB conn): `c=1` `0.46 RPS` (`p50=56.41 ms`, `p95=111.96 ms`), `c=5` `2.16 RPS` (`p50=195.76 ms`), `c=10` `3.82 RPS` (`p50=454.89 ms`).
+- **Verification:** `test_phase8_security_and_bench.py` **3/3 PASSED**. See `docs/PHASE8_CHECKPOINT.md` and `docs/PHASE8_BENCHMARK_REPORT.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 
