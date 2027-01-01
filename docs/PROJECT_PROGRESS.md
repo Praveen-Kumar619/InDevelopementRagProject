@@ -209,14 +209,14 @@
 ## Completed Phase 9.1 (Final Deployment Verification & Engineering Closure)
 - **Docker & Env Hardening:** Added root `.dockerignore` (2.49 MB backend build context), removed all fallback passwords/JWT secrets in `docker-compose.yml` (`:?`), reconciled host vs Docker vars in `.env.example`, updated CI `docker-config-validate`, and added `backend/app/core/prepare_models.py` for one-time `hf_cache` initialization.
 - **Bootstrap, Backup & Health:** Extended `bootstrap.py` to provision all 3 restricted login roles (`rag_app_login`, `rag_auth_login`, `rag_admin_login`); hardened `scripts/backup_postgres.ps1` with explicit `$LASTEXITCODE` and non-empty file checks; updated `/health/ready` to return HTTP `503` when DB/runtime role is degraded and report `retrieval_ready` vs `inference_ready`. See `docs/PHASE9_1_CHECKPOINT.md` and `docs/LOCAL_DEPLOYMENT_GUIDE.md`.
+- **Live local deployment verified:** Backup created & restore-tested (`backups/rag_db_20270101_144121.dump`), migrations `011`–`015` applied with all legacy records preserved (`documents=9`, `document_pages=18`, `chunks=18`, `document_acls=0`), all 3 restricted logins verified, offline `hf_cache` verified (`RAG_OFFLINE_MODELS=1`), `OLLAMA_ALLOW_REMOTE=1` added to `docker-compose.yml` (commit `5ed7949`), all 3 containers healthy, `/health/ready` reports `status="ready"` direct and via Nginx, and user personally verified upload, grounded answers, citations, follow-ups, and access isolation.
 
-## Planned (not yet implemented)
-- Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
+## Completed Phase 10 (Final Documentation, Portfolio Presentation, Knowledge Transfer & Interview Prep)
+- Polished [README.md](../README.md) with architecture overview, verified benchmark results, setup/Docker instructions, and honest limitations.
+- Created [SYSTEM_ARCHITECTURE.md](SYSTEM_ARCHITECTURE.md) (7 Mermaid diagrams derived directly from code, including the actual 11-node LangGraph `StateGraph` and PostgreSQL ER schema).
+- Created [FINAL_BENCHMARK_REPORT.md](FINAL_BENCHMARK_REPORT.md), [DEMO_GUIDE.md](DEMO_GUIDE.md), [PROJECT_LEARNING_GUIDE.md](PROJECT_LEARNING_GUIDE.md), [CODEBASE_WALKTHROUGH.md](CODEBASE_WALKTHROUGH.md), [INTERVIEW_PREPARATION.md](INTERVIEW_PREPARATION.md), and [PHASE10_CHECKPOINT.md](PHASE10_CHECKPOINT.md).
+- Updated [ARCHITECTURE_DECISIONS.md](ARCHITECTURE_DECISIONS.md) (ADRs 64–69).
+- **Project status:** Final phase complete. No new features or cloud/paid services introduced.
 
-## Known limitations
-- Tenant scoping and checkpoint ownership are application-enforced (not full auth, RBAC, document ACLs, or PostgreSQL RLS — Phase 6).
-- `InMemorySaver` checkpointing is process-local and non-persistent across restarts.
-- `LangChainRetrieverAdapter` in `hybrid_retriever.py` remains as a deprecated dict wrapper for backward compatibility; use `EnterpriseLangChainRetriever` for real `Document` objects.
-- Phase 4 benchmark uses a deterministic fake LLM for fast controlled routing/retrieval evaluation; real Ollama E2E is verified separately by `test_live_e2e_postgres_langgraph_ollama_agentic_rag`.
-- Small synthetic evaluation corpora; comprehensive multi-document RAGAS evaluation is deferred to Phase 5.
-- Exact pgvector cosine scan (ANN indexes deferred to Phase 8).
+## Optional Future Improvements (Not Mandatory Phases)
+- Connection pooling (`psycopg_pool`), HNSW/IVFFlat pgvector ANN benchmarks on larger corpora, persistent LangGraph checkpointer, fresh 50-doc Agentic-vs-Conventional + independent-judge RAGAS evaluation, remote CI execution confirmation, and TLS/secrets hardening if ever deployed publicly.

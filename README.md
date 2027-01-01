@@ -1,114 +1,260 @@
 # Enterprise Agentic RAG Platform
 
-A local-first, zero-cost knowledge assistant, built step by step for learning.
+A self-hosted, privacy-oriented enterprise knowledge retrieval platform built with **FastAPI**, **React + TypeScript**, **PostgreSQL + pgvector**, **LangChain**, **LangGraph**, **hybrid retrieval (BM25 + dense + RRF + cross-encoder reranking)**, and **local Ollama LLM inference** — designed to run completely locally with zero mandatory paid APIs or cloud services.
 
-## Status
-**Implemented and verified (Phases 1–6 complete):**
-- **Phase 6 Enterprise Security (`backend/app/security/`, migration `008_phase_6_security_and_rls`):** Local dev JWT (`HS256`, disabled by default) + Microsoft Entra ID-compatible (`RS256`, mocked JWKS) auth (`PyJWT==2.15.1`, `bcrypt==5.1.0`, `cryptography==51.0.1`), tenant-scoped granular RBAC, default-restricted `document_acls` with deny precedence, PostgreSQL Row-Level Security (`app_doc_read_allowed()`, restricted `rag_runtime` role `NOBYPASSRLS`), `SecureHybridRetriever` (SQL/RLS + ACL-fingerprinted BM25 cache), `SecureRAGService` (thread ownership + pre-gen ACL revalidation), `SecureDocumentService`, `SecretProvider` (`EnvSecretProvider` + optional `AzureKeyVaultSecretProvider`), and append-oriented redacting `AuditLogger`.
-- **Phase 5 RAGAS Evaluation & Regression Gates (`backend/app/evaluation/`):** Genuine local `ragas==0.4.4` (`Faithfulness`, `AnswerRelevancy`, `LLMContextPrecisionWithReference`, `LLMContextRecall`) wrapped around local Ollama + offline `LocalEmbedder` (zero external API keys), versioned dataset `data/eval_phase5/` (14 synthetic docs, 42 questions: 12 tuning / 30 held-out eval), deterministic metrics & `FailureCategory` taxonomy, automated regression checker (`python -m app.evaluation.regression`, exit codes `0`/`1`/`2`), and `.github/workflows/ci-eval.yml`.
-- **Phase 4 Agentic RAG (`backend/app/agentic/`):** Genuine `langchain-core==1.9.8` (`Document`, `BaseRetriever`, `BaseChatModel`, `ChatPromptTemplate`) and `langgraph==1.3.6` (`StateGraph` + `InMemorySaver` tenant-scoped checkpointing) orchestrating 11 nodes: query analysis, rewriting/decomposition, adaptive routing (`fixed`/`heuristic`/`llm_adaptive`), revision-aware multi-query retrieval, conditional cross-encoder reranking, relevance/sufficiency grading, bounded corrective retrieval, grounded generation, deterministic + optional LLM citation/grounding validation, and safe abstention with structured execution traces and CLI (`python -m app.agentic.service`).
-- Unified multi-format document loading (`DocumentLoaderRegistry`, `LoadedDocument`, `SourceUnit`, `SourceLocation`, `TableRecord`) supporting **PDF**, **DOCX** (`python-docx==1.2.0`), **TXT** (UTF-8 / UTF-8-BOM with strict decoding and line ranges), and **PNG / JPEG** images
-- Local **Tesseract OCR** (`pytesseract==0.3.13`, `Pillow==13.0.0`, optional fallback for scanned/mixed PDFs and images, blank-page detection, CER/WER evaluation)
-- Structured **table extraction** for PDF (PyMuPDF `find_tables()`) and DOCX, header-aware row serialization, and row-boundary oversized table splitting
-- Four configurable **chunking strategies** (`fixed`, `token`, `recursive`, `semantic`) with model token-limit enforcement and extraction/chunking-aware deduplication (`006_phase_2_1_integrity`)
-- **Phase 3 & 3.1 Hybrid Retrieval & Reranking:** Tenant- and profile-scoped **BM25** (`rank-bm25==0.2.2`, Unicode + compound identifier tokenizer, tokenless-corpus safety, PostgreSQL revision-validated `BM25IndexManager` via migration `007_phase_3_1_corpus_revisions`), hardened **Reciprocal Rank Fusion** (`k=60`, per-method deduplication keeping best valid rank, strict metadata/score/rank checks), thread-safe lazy local **Cross-Encoder** reranker (`cross-encoder/ms-marco-MiniLM-L-6-v2` with strict output validation, truncation reporting, and RRF fallback), reusable `HybridRetriever` (`dense`, `bm25`, `hybrid`, `hybrid_rerank`, `with_store()`), lightweight dict-returning `LangChainRetrieverAdapter`, and full stage diagnostics in `rag_pipeline`
-- Page-level PDF text extraction with collision-free document identity (`document_id`, SHA-256 `content_hash`, version, tenant)
-- Text cleaning with conservative compound/acronym hyphen preservation and `raw_text` retention
-- Overlapping word-boundary chunking with page-level isolation and collision-free chunk IDs
-- Local CPU embedding generation with `sentence-transformers/all-MiniLM-L6-v2` (384 dims), strict shape/norm validation, token-limit rejection, verified model revision pinning, and `--offline` cache mode
-- Manual vectorized NumPy cosine similarity search with immutable read-only `VectorIndex` (no duplicate chunk IDs), conservative revision compatibility checks, zero-vector rejection, truncated `MRR@K` metrics, and single-query / interactive CLI modes
-- Persistent vector storage with PostgreSQL 17 + pgvector (digest-pinned, bound to `127.0.0.1`), versioned idempotent migrations (`schema_migrations`), `document_pages` source traceability with explicit `text_source` provenance, idempotent content-hash deduplication before embedding generation, atomic document/page/chunk transactions, plain `INSERT` collision protection, mandatory tenant scoping, and isolated temporary-schema DB tests
-- End-to-end basic local RAG generation with Ollama (`backend/app/generation/`): loopback-only endpoint enforcement (blocks remote hosts, redirects, and proxies by default), defense-in-depth generation-boundary tenant checks, XML-delimited `<source>` context builder (dedupes chunk IDs, skips empty chunks, honors char budget), strict `AnswerStatus` (`ANSWERED`, `INSUFFICIENT_EVIDENCE`, `INVALID_OUTPUT`, `LLM_ERROR`), rejection of empty/uncited/unknown-citation/mixed-abstention/truncated outputs, standardized abstention, and full citation metadata. *(Note: valid `[S#]` references verify reference integrity only, not automated semantic faithfulness.)*
+---
 
-**Not yet implemented:** Production FastAPI backend & React frontend (Phase 7), live Azure Entra ID & Key Vault deployment, and 5,000+ doc ANN scaling.
+## Table of Contents
 
-## Setup (verified with Python 3.13.5 on Windows)
-From the project root:
+1. [Project Overview](#project-overview)
+2. [Problem Statement & Motivation](#problem-statement--motivation)
+3. [Main Capabilities](#main-capabilities)
+4. [System Architecture](#system-architecture)
+5. [Retrieval Pipeline](#retrieval-pipeline)
+6. [Agentic Workflow (LangGraph)](#agentic-workflow-langgraph)
+7. [Security Architecture](#security-architecture)
+8. [Technology Stack](#technology-stack)
+9. [Application Screenshots](#application-screenshots)
+10. [Benchmark Results](#benchmark-results)
+11. [Evaluation Methodology](#evaluation-methodology)
+12. [Local & Docker Setup](#local--docker-setup)
+13. [Demonstration Workflow](#demonstration-workflow)
+14. [Repository Structure](#repository-structure)
+15. [Testing and CI](#testing-and-ci)
+16. [Known Limitations & Future Improvements](#known-limitations--future-improvements)
+17. [Documentation Index](#documentation-index)
 
-    # Windows PowerShell
-    python -m venv .venv
-    .\.venv\Scripts\Activate.ps1
+---
 
-    # Linux or macOS
-    python3 -m venv .venv
-    source .venv/bin/activate
+## Project Overview
 
-    # CPU-only PyTorch (avoids multi-GB CUDA downloads)
-    python -m pip install torch==2.16.0+cpu --index-url https://download.pytorch.org/whl/cpu
-    python -m pip install -r backend/requirements.txt
+This repository implements an end-to-end, multi-tenant **Enterprise Agentic RAG Platform** developed across Phases 1–10 as an undergraduate AI/ML engineering portfolio project. Unlike a simple single-file PDF chatbot, it combines:
 
-## Local PostgreSQL + pgvector (Milestones 6–6.1)
-1. Copy `.env.example` to `.env` and replace `<replace-with-local-password>` with a local password. Never commit `.env`.
-2. Start the localhost-only, digest-pinned container:
+- **Hybrid lexical + semantic retrieval** with Reciprocal Rank Fusion (RRF) and conditional cross-encoder reranking.
+- **Stateful LangGraph orchestration** with query analysis, rewriting, adaptive routing, bounded corrective retrieval, evidence grading, answer validation, and safe abstention.
+- **Defense-in-depth authorization** using local JWT authentication, RBAC, document-level ACLs, PostgreSQL Row-Level Security (RLS), separated database login roles, and transaction-bound document ownership.
+- **Full local reproducibility** using Docker Compose, persistent PostgreSQL/model volumes, local Sentence Transformers, and host-based Ollama.
 
-       docker compose up -d --wait
+## Problem Statement & Motivation
 
-3. Set environment variables (matching `.env`):
+Organizations store critical knowledge across PDFs, Word documents, manuals, and policy files. Two failure modes limit basic knowledge tools:
 
-       $env:DATABASE_URL = "postgresql://rag_user:<your-local-password>@127.0.0.1:5432/rag_db"
-       $env:TEST_DATABASE_URL = $env:DATABASE_URL
-       $env:HF_HUB_OFFLINE = "1"
+1. **Keyword search alone** misses paraphrases and semantic relationships.
+2. **Unconstrained LLMs** lack access to private enterprise records and can hallucinate plausible-sounding but unsupported answers.
 
-4. Inspect and apply safe, versioned schema migrations:
+A reliable enterprise RAG system must retrieve **currently authorized** evidence, fuse complementary lexical and semantic signals, ground answers with **document- and page-level citations**, abstain when evidence is insufficient, and prevent unauthorized data from ever reaching a reranker, prompt, or conversation history.
 
-       cd backend
-       python -m app.storage.migrations --inspect --dry-run
-       python -m app.storage.migrations --apply
+## Main Capabilities
 
-5. Ingest, list, query, and compare (note: `--tenant-id` is required):
+- **Multi-format document ingestion:** PDF (PyMuPDF), DOCX (`python-docx`), and TXT loaders with optional Tesseract OCR fallback, structured table extraction, text cleaning, and content-hash deduplication.
+- **Configurable chunking:** `fixed`, `token` (using the `all-MiniLM-L6-v2` tokenizer), `recursive`, and `semantic` strategies with physical PDF page provenance.
+- **Hybrid retrieval:** BM25 (`rank-bm25`), exact pgvector cosine search, RRF (`k=60`), and lazy thread-safe cross-encoder reranking (`ms-marco-MiniLM-L-6-v2`).
+- **Transactional BM25 cache invalidation:** Revision-tracked `corpus_revisions` table with PostgreSQL triggers ensures cached BM25 indexes stay aligned with committed database changes.
+- **Stateful Agentic RAG (LangGraph + LangChain):** 11-node `StateGraph` with execution budgets, multi-turn conversation memory restoration, citation format validation, and explicit `fast_local` vs `fully_verified` profiles.
+- **Enterprise security model:** Local JWT auth (`bcrypt`), tenant-scoped RBAC, document-level ACLs, PostgreSQL RLS, 3 separated DB login roles (`rag_app_login`, `rag_auth_login`, `rag_admin_login`), and security audit logging.
+- **Production-style web app:** FastAPI REST API + React/TypeScript/Vite frontend served via Nginx with chat, citations, document upload/job polling, permission management, audit logs, and evaluation views.
+- **Evaluation & benchmarking:** Genuine RAGAS integration (faithfulness, answer relevancy, context precision, context recall), deterministic metrics, versioned datasets, regression checking, and reproducible retrieval benchmarks.
 
-       python -m app.storage.pgvector_store --tenant-id demo-tenant --ingest ../data/sample_documents --offline
-       python -m app.storage.pgvector_store --tenant-id demo-tenant --ingest ../data/eval_phase2_v2/corpus --chunking-strategy token --max-tokens 180 --token-overlap 24 --retrieval-profile phase21-token --offline
-       python -m app.storage.pgvector_store --tenant-id demo-tenant --list
-       python -m app.storage.pgvector_store --tenant-id demo-tenant --query "How many vacation days do employees receive?" --top-k 2 --offline
-       python -m app.storage.pgvector_store --tenant-id demo-tenant --compare ../data/sample_documents --offline --top-k 3
+## System Architecture
 
-> **Safety:** Never run `docker compose down -v` if you want to keep indexed documents. Changing `POSTGRES_PASSWORD` in `.env` does not update an already-initialized PostgreSQL volume; use `ALTER USER` inside Postgres instead.
+```mermaid
+flowchart LR
+    U[Browser] --> FE[rag_frontend<br/>React + Nginx :5173]
+    FE -->|/api & /health| BE[rag_backend<br/>FastAPI :8000]
+    BE --> AUTH[JWT + RBAC + ACL]
+    BE --> LG[LangGraph StateGraph<br/>11 Nodes]
+    LG --> RET[Hybrid Retriever<br/>BM25 + pgvector + RRF + Reranker]
+    RET --> DB[(rag_pgvector<br/>PostgreSQL 17 + pgvector)]
+    BE --> HF[(hf_cache Volume<br/>MiniLM Embeddings + Reranker)]
+    LG --> OLL[Host Ollama :11434<br/>llama3:latest]
+```
 
-## Offline Mode
-After downloading `sentence-transformers/all-MiniLM-L6-v2` once, pass `--offline` to CLI commands (or set `$env:HF_HUB_OFFLINE = "1"` / `export HF_HUB_OFFLINE=1`). This passes `local_files_only=True` to Sentence Transformers so no remote model repository calls are made.
+See [docs/SYSTEM_ARCHITECTURE.md](docs/SYSTEM_ARCHITECTURE.md) for all seven detailed Mermaid diagrams (system, ingestion, hybrid retrieval, LangGraph state graph, security, ER schema, and deployment).
 
-## Run Phase 5.1 Resumable Evaluation, Regression Gate & Baseline Promotion
-    cd backend
-    python -m app.evaluation.runner --configs B_hybrid_rerank_rag --metrics faithfulness answer_relevancy context_precision context_recall --subset-ids e01 e17 e28 --output-dir ../docs/phase5_1_candidate --resume
-    python -m app.evaluation.regression --baseline ../docs/phase5_regression_baseline.json --candidate ../docs/phase5_benchmark_results.json --config B_hybrid_rerank_rag --require-ragas faithfulness context_recall
-    python -m app.evaluation.baseline --candidate ../docs/phase5_1_candidate/benchmark_results.json --config B_hybrid_rerank_rag --approve-to ../docs/approved_baseline.json
+## Retrieval Pipeline
 
-## Run Phase 4 Stateful Agentic RAG (LangChain + LangGraph)
-    cd backend
-    python -m app.agentic.service --tenant-id phase2-demo --retrieval-profile phase21-token --query "How much paid sick leave is available?" --routing-policy heuristic --offline --cpu --trace
-    python -m app.agentic.service --tenant-id phase2-demo --retrieval-profile phase21-token --query "How many annual leave days do full-time employees receive?" --query "What about part-time employees?" --thread-id demo-conv --offline --cpu --trace
+1. **Query preparation** — Normalizes query text and preserves tenant + retrieval-profile scope.
+2. **BM25 sparse retrieval** — Tokenizes exact identifiers (`FIDO2`, `HR-100`, `SEV-1`) and scores against a revision-verified in-memory index.
+3. **Dense vector retrieval** — Embeds the query with `sentence-transformers/all-MiniLM-L6-v2` (384 dims) and executes exact cosine distance search in pgvector (`1 - (embedding <=> query)`).
+4. **Reciprocal Rank Fusion (RRF)** — Fuses ranked lists deterministically (`sum(1 / (k + rank))`, default `k=60`) with duplicate and metadata conflict checks.
+5. **Conditional cross-encoder reranking** — Scores top candidates jointly with `cross-encoder/ms-marco-MiniLM-L-6-v2` when reranking is enabled, with fail-safe fallback to RRF ordering.
+6. **Grounded generation** — Wraps selected chunks in `<source id="S#">` XML delimiters, enforces citation references, and validates output before returning.
 
-## Run End-to-End Basic RAG (Milestone 7)
-Requires a running local Ollama server (tested with `ollama 0.40.26` and `llama3:latest`):
+## Agentic Workflow (LangGraph)
 
-    cd backend
-    python -m app.generation.rag_pipeline --tenant-id phase2-demo --retrieval-profile phase21-token --retrieval-mode hybrid_rerank --query "How much paid sick leave is available?" --top-k 3 --offline --cpu --diagnostics
-    python -m app.generation.rag_pipeline --tenant-id m61-verify --demo --top-k 2 --offline --cpu
+The platform uses a genuine LangGraph `StateGraph` (`backend/app/agentic/graph.py`) with 11 explicit nodes:
 
-Pass `--cpu` if your Windows Ollama build hits a CUDA initialization error.
+`START → analyze_query → rewrite_query → route_retrieval → retrieve_evidence → conditional_rerank → grade_evidence → check_sufficiency`
 
-## Run Tests (deduplicated marker groups)
-    cd backend
-    python -m pytest -v -m "not integration and not postgres and not ollama and not ocr and not reranker"   # 98 unit tests
-    $env:HF_HUB_OFFLINE = "1"
-    python -m pytest -v -m "integration and not postgres and not ocr and not ollama and not reranker"       # 4 offline embedding tests
-    python -m pytest -v -m "ocr and not postgres and not ollama"                                             # 1 live OCR evaluation test
-    python -m pytest -v -m "reranker and not postgres and not ollama"                                        # 1 live Cross-Encoder test
-    python -m pytest -v -m "postgres and not ollama"                                                         # 13 isolated PostgreSQL tests
-    $env:OLLAMA_CPU = "1"
-    python -m pytest -v -m ollama                                                                            # 2 live Ollama tests (incl. pgvector->Ollama E2E)
+- If evidence is insufficient and budget remains: `plan_corrective_retrieval → rewrite_query` (bounded retry loop).
+- Otherwise: `generate_answer → validate_answer` (which can route back to `plan_corrective_retrieval`, `generate_answer`, or `finalize → END`).
 
-*(Total unique tests: **172** — including Phase 6 auth, RBAC, ACL, real PostgreSQL `rag_runtime` RLS, reranker spy, and live Ollama HR-vs-employee security demo.)*
+Two execution profiles are supported:
+- **`fast_local` (default):** Deterministic heuristics for grading/grounding to keep CPU latency practical.
+- **`fully_verified`:** Enables optional LLM-based evidence grading and grounding checks at higher local inference cost.
 
-Integration tests create and drop their own temporary schema (`rag_test_<id>`) inside `TEST_DATABASE_URL` so development tables in `public` are never modified.
+## Security Architecture
 
-## Layout
-- `backend/app/ingestion/` reads, cleans, and chunks documents
-- `backend/app/embeddings/` generates validated local dense embeddings
-- `backend/app/retrieval/` aligned `VectorIndex`, NumPy cosine search, and evaluation
-- `backend/app/storage/` `schema.sql`, versioned `migrations.py`, and `PgVectorStore`
-- `backend/app/generation/` Ollama client, grounding prompts, citation extraction, and basic RAG pipeline
-- `backend/tests/` unit, embedding integration, isolated PostgreSQL, and Ollama RAG tests
-- `data/sample_documents/` three fictional two-page PDFs, safe to share
-- `docs/` progress, decisions and learning notes
+Defense in depth is enforced across five layers:
+
+1. **Authentication:** Local JWT tokens signed with `RAG_JWT_SIGNING_SECRET` (`bcrypt` password hashing, rate-limited login).
+2. **Application RBAC & ACLs:** Tenant membership, roles (`tenant_admin`, `document_manager`, `knowledge_reader`, `auditor`), group memberships, and document/version ACLs.
+3. **PostgreSQL Row-Level Security (RLS):** Explicit `SELECT`/`INSERT`/`UPDATE`/`DELETE` policies on `documents`, `document_pages`, and `chunks`, plus transaction-bound document ownership claims (migration `015_phase_9_trusted_doc_claims`).
+4. **Separated database login roles:**
+   - `rag_app_login` — Runtime retrieval, chat, and document queries under RLS.
+   - `rag_auth_login` — Narrowly scoped credential verification only.
+   - `rag_admin_login` — RBAC, group, and ACL management.
+5. **Authorization revalidation & history safety:** Protected evidence is revalidated before generation and before restoring prior conversation turns, so revoked document content cannot leak through follow-up questions.
+
+## Technology Stack
+
+| Layer | Technologies |
+|---|---|
+| **Backend & API** | Python 3.13, FastAPI, Pydantic, `psycopg` 3, Uvicorn |
+| **Database** | PostgreSQL 17, `pgvector` (exact cosine distance), versioned SQL migrations (`001`–`015`) |
+| **Retrieval & ML** | `sentence-transformers` (`all-MiniLM-L6-v2`, `ms-marco-MiniLM-L-6-v2`), `rank-bm25`, CPU-only PyTorch, NumPy |
+| **Agent Orchestration** | `langchain-core`, `langgraph` (`StateGraph`, `InMemorySaver`) |
+| **LLM Inference** | Local Ollama (`llama3:latest` via stdlib HTTP client) |
+| **Ingestion & OCR** | PyMuPDF (`fitz`), `python-docx`, Tesseract OCR (`pytesseract`), Pillow |
+| **Evaluation** | RAGAS, custom deterministic retrieval & grounding evaluators, regression CLI |
+| **Frontend** | React, TypeScript, Vite, Nginx |
+| **Security** | PyJWT, `bcrypt`, `cryptography`, PostgreSQL RLS |
+| **DevOps & CI** | Docker, Docker Compose, PowerShell backup script, GitHub Actions (`ci-eval.yml`) |
+
+## Application Screenshots
+
+> Actual desktop browser screenshots have not been committed yet. Capture sanitized fictional-data screenshots following the exact checklist in [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md#screenshot-checklist) and place them under `docs/assets/screenshots/`.
+
+## Benchmark Results
+
+### Phase 8.1 Corrected Synthetic Retrieval Ablation (`docs/phase8_1_bench/`)
+
+- **Corpus:** 50 synthetic enterprise TXT documents (seed `42`), 150 source units, 150 embeddings, 36 queries (33 answerable, 3 unanswerable).
+- **Ingestion:** `50/50` succeeded, `0` failed, `52.75 s` total (includes initial model loading: first 10 docs `46.40 s`, remaining 40 docs `6.35 s`), `56.87 docs/min` overall.
+
+| Method | Precision@5 | Recall@5 | Hit@5 | MRR@10 | nDCG@5 | Mean Latency | p95 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `bm25` | 0.2182 | 1.0000 | 1.0000 | **0.9242** | **0.9441** | **9.72 ms** | **12.20 ms** |
+| `dense` | 0.1758 | 0.8485 | 0.8788 | 0.6442 | 0.6899 | 64.87 ms | 76.05 ms |
+| `hybrid` (RRF) | 0.2000 | 0.9091 | 0.9091 | 0.8470 | 0.8459 | 69.72 ms | 80.48 ms |
+| `hybrid_rerank` | 0.2182 | 1.0000 | 1.0000 | **0.9242** | **0.9441** | 532.09 ms | 580.14 ms |
+
+**Key takeaway:** On this identifier-heavy synthetic corpus, `bm25` matched `hybrid_rerank` on aggregate relevance while running ~55× faster. Hybrid RRF substantially outperformed `dense` alone, and reranking restored `MRR@10=0.9242` at a significant CPU latency cost.
+
+### Concurrent Direct Retrieval Load (`docs/phase8_1_bench/`)
+
+- `1 worker`: `0.45 RPS` (`p50=80.40 ms`, `p95=140.33 ms`, `20/20` OK)
+- `5 workers`: `2.19 RPS` (`p50=148.10 ms`, `p95=191.34 ms`, `20/20` OK)
+- `10 workers`: `3.73 RPS` (`p50=480.44 ms`, `p95=520.45 ms`, `20/20` OK)
+
+*(Direct retrieval component test, not authenticated FastAPI throughput.)*
+
+For historical Phase 5 / 5.1 RAGAS scores, sample sizes, and methodological caveats, see [docs/FINAL_BENCHMARK_REPORT.md](docs/FINAL_BENCHMARK_REPORT.md).
+
+## Evaluation Methodology
+
+- **Retrieval metrics:** `Precision@K`, `Recall@K`, `Hit@K`, `MRR@K`, `nDCG@K`.
+- **End-to-end deterministic metrics:** Retrieved evidence recall, generation-context coverage, expected fact coverage, citation validity, abstention accuracy, prompt-injection resistance.
+- **RAGAS metrics:** Faithfulness, Answer Relevancy, Context Precision, Context Recall (evaluated with explicit denominators separating applicable samples from abstentions/failures).
+- **Regression gate:** `python -m app.evaluation.regression` validates dataset manifest hashes, sample counts, and metric ranges with exit codes `0` (pass), `1` (regression), `2` (invalid/incompatible artifact).
+
+## Local & Docker Setup
+
+Full step-by-step instructions (including fresh vs existing database guidance and troubleshooting) are in [docs/LOCAL_DEPLOYMENT_GUIDE.md](docs/LOCAL_DEPLOYMENT_GUIDE.md) and [docs/APPLICATION_SETUP.md](docs/APPLICATION_SETUP.md).
+
+### Prerequisites
+
+- Docker Desktop (with Compose v2)
+- Python 3.13+ (for local migration/bootstrap scripts)
+- Local [Ollama](https://ollama.com/) with `llama3:latest` pulled (`ollama pull llama3:latest`)
+
+### Quick Start (Docker Compose)
+
+1. **Configure environment:** Copy `.env.example` to `.env` and populate strong random values for all required DB passwords, `RAG_JWT_SIGNING_SECRET` (32+ chars), and connection URLs. **Never commit `.env`.**
+2. **Start PostgreSQL:**
+   ```powershell
+   docker compose up -d postgres
+   ```
+3. **Apply migrations & bootstrap roles/demo users (fresh DB):**
+   ```powershell
+   cd backend
+   python -m app.storage.migrations --apply
+   python -m app.core.bootstrap `
+     --app-password $env:RAG_APP_PASSWORD `
+     --auth-password $env:RAG_AUTH_PASSWORD `
+     --admin-password $env:RAG_ADMIN_PASSWORD `
+     --demo-password <STRONG_DEMO_PASSWORD>
+   ```
+4. **Populate local Hugging Face model cache (one-time):**
+   ```powershell
+   docker compose --profile app run --rm -e RAG_OFFLINE_MODELS=0 backend python -m app.core.prepare_models
+   ```
+5. **Start the complete stack:**
+   ```powershell
+   docker compose --profile app up -d
+   ```
+6. **Verify health & open app:**
+   - Frontend: http://127.0.0.1:5173
+   - Swagger API Docs: http://127.0.0.1:8000/docs
+   - Readiness probe: http://127.0.0.1:8000/health/ready
+7. **Safe shutdown (preserves database & model volumes):**
+   ```powershell
+   docker compose --profile app down
+   ```
+
+## Demonstration Workflow
+
+See [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) for a 3–5 minute live demo script covering login, fictional PDF upload, grounded citations, follow-up pronoun resolution, unsupported abstention, and document access isolation.
+
+## Repository Structure
+
+```text
+├── backend/
+│   ├── app/
+│   │   ├── agentic/        # LangGraph 11-node StateGraph, routing, validation
+│   │   ├── api/            # FastAPI routers, DI container, Pydantic schemas
+│   │   ├── benchmarking/   # Phase 8/8.1 corpus, metrics, and runner
+│   │   ├── core/           # Config, 3-role bootstrap, model cache initializer
+│   │   ├── embeddings/     # Local Sentence Transformer embedder
+│   │   ├── evaluation/     # RAGAS, deterministic metrics, regression checker
+│   │   ├── generation/     # Ollama client, LangChain wrapper, grounded prompts
+│   │   ├── ingestion/      # PDF/DOCX/TXT loaders, OCR, tables, chunkers
+│   │   ├── retrieval/      # BM25, pgvector, RRF, cross-encoder, scope guards
+│   │   ├── security/       # JWT auth, RBAC, ACL repo, RLS wrapper, auditing
+│   │   └── storage/        # PgVectorStore, schema.sql, migrations 001–015
+│   └── tests/              # Unit, integration, postgres, ollama & security tests
+├── frontend/               # React + TypeScript + Vite + Nginx reverse proxy
+├── docs/                   # Architecture, benchmarks, learning guide, checkpoints
+├── scripts/                # PostgreSQL backup helper (backup_postgres.ps1)
+├── .github/workflows/      # GitHub Actions CI & evaluation validation
+├── docker-compose.yml      # Local postgres + backend + frontend orchestration
+└── .env.example            # Environment variable template (no real secrets)
+```
+
+## Testing and CI
+
+- **Pytest suites** use markers (`not integration and not postgres and not ollama`, `integration`, `postgres`, `ollama`) with isolated temporary PostgreSQL schemas so development data in `public` is never altered.
+- **GitHub Actions** (`.github/workflows/ci-eval.yml`) defines automated validation checks including Docker Compose configuration validation and regression-checker tests.
+- **Local verification status (Phase 9.1 deployment):** `rag_pgvector`, `rag_backend`, and `rag_frontend` healthy; `/health/ready` reports `ready`, `database=true`, `restricted_runtime_role=true`, `retrieval_ready=true`, `inference_ready=true`, `ollama_available=true`; offline model loading verified; all 3 restricted DB logins verified.
+
+## Known Limitations & Future Improvements
+
+- **Small synthetic benchmarks:** Current retrieval and evaluation results use synthetic corpora (14–50 documents), with some ambiguous relevance labels noted in the Phase 8.1 review. They do not establish production-scale capacity.
+- **CPU-only inference latency:** Local `llama3:latest` generation and cross-encoder reranking run on CPU (seconds to tens of seconds per RAG turn).
+- **Pending fresh evaluations:** A fresh conventional-vs-Agentic comparison and 4-metric RAGAS run on the 50-document corpus have not yet been executed; historical Phase 5 / 5.1 artifacts are preserved separately.
+- **Local deployment boundary:** Bound to `127.0.0.1` for local self-hosted operation; public internet deployment would require TLS termination, distributed rate limiting, managed secrets, connection pooling (`psycopg_pool`), and horizontal scaling.
+- **Optional future work:** Connection pooling, HNSW/IVFFlat ANN indexing benchmarks on larger corpora, persistent LangGraph checkpointer (`AsyncPostgresSaver`), and remote CI execution verification.
+
+## Documentation Index
+
+- [System Architecture & Diagrams](docs/SYSTEM_ARCHITECTURE.md)
+- [Final Benchmark Report](docs/FINAL_BENCHMARK_REPORT.md)
+- [Complete Project Learning Guide](docs/PROJECT_LEARNING_GUIDE.md)
+- [Codebase Walkthrough](docs/CODEBASE_WALKTHROUGH.md)
+- [Architecture Decisions (ADRs)](docs/ARCHITECTURE_DECISIONS.md)
+- [Demo Guide & Screenshot Checklist](docs/DEMO_GUIDE.md)
+- [Interview Preparation & Resume Bullets](docs/INTERVIEW_PREPARATION.md)
+- [Local Deployment Guide](docs/LOCAL_DEPLOYMENT_GUIDE.md)
+- [Security Architecture](docs/SECURITY_ARCHITECTURE.md)
+- [API Reference](docs/API_REFERENCE.md)
+- [Project Progress History](docs/PROJECT_PROGRESS.md)

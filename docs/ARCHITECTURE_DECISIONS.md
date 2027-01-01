@@ -283,3 +283,30 @@
     directly under non-superuser `rag_runtime` (`NOBYPASSRLS`) via transaction-local
     `set_config(..., TRUE)`, (5) ACL-fingerprinted BM25 caching + pre-rerank/pre-generation
     revalidation, and (6) append-oriented, redacting `security_audit_events`.
+
+64. **Explicit operation-specific RLS policies (Phase 6.1, migration `009`):**
+    Replaced broad `FOR ALL` tenant policies (which PostgreSQL OR-combined with `SELECT` ACL
+    policies) with explicit `SELECT`/`INSERT`/`UPDATE`/`DELETE` policies under
+    `FORCE ROW LEVEL SECURITY`, eliminating read-isolation bypasses.
+65. **Three separated PostgreSQL login roles (Phase 7.1 & 9.1):**
+    Split database access into `rag_auth_login` (credential check only), `rag_admin_login`
+    (RBAC/groups/ACLs), and `rag_app_login` (runtime retrieval/chat under RLS), enforcing least
+    privilege across FastAPI dependencies.
+66. **Persistent authorized conversation memory (Phase 7.1, migration `012`):**
+    Persisted `conversations`, `conversation_messages`, `message_citations`, and
+    `message_evidence_resources` in PostgreSQL. Prior turns are restored only after revalidating
+    every contributing document version against current ACLs, preventing revoked data leakage.
+67. **Transaction-bound document ownership trigger (Phase 9, migration `015`):**
+    An `AFTER INSERT ON documents` `SECURITY DEFINER` trigger records `(creator_user_id,
+    created_tx = txid_current())` in `document_ingestion_claims`. Initial ACL assignment
+    requires same-transaction creation, preventing unauthorized claims on pre-existing or
+    ACL-empty documents.
+68. **Self-hosted Docker Compose & local-first scope (Phase 9–10):**
+    Orchestrates `rag_pgvector`, non-root `rag_backend` (with offline `hf_cache` volume), and
+    Nginx-backed `rag_frontend`, calling host Ollama via `host.docker.internal:11434` with
+    explicit `OLLAMA_ALLOW_REMOTE=1` opt-in in Compose. No cloud services, paid APIs, Redis,
+    Kafka, or Kubernetes are required for the completed local portfolio platform.
+69. **Honest evaluation & portfolio reporting (Phase 10):**
+    Documents verified Phase 8.1 and historical Phase 5/5.1 artifacts separately, explicitly
+    recording small synthetic corpus caveats, shared-model judge bias, BM25's strong lexical
+    performance vs reranking latency, and pending fresh 50-doc Agentic/RAGAS comparisons.
