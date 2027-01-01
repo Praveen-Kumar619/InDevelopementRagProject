@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import JSONResponse
 
 from app.api.dependencies import AppContainer, get_container
 from app.security.repository import verify_restricted_runtime_connection
@@ -16,7 +17,7 @@ def health_live() -> dict[str, str]:
 
 
 @router.get("/health/ready")
-def health_ready(container: AppContainer = Depends(get_container)) -> dict[str, object]:
+def health_ready(container: AppContainer = Depends(get_container)) -> JSONResponse:
     db_ok = False
     runtime_ok = False
     ollama_ok = False
@@ -50,10 +51,15 @@ def health_ready(container: AppContainer = Depends(get_container)) -> dict[str, 
     except Exception:
         ollama_ok = False
 
-    return {
-        "status": "ready" if (db_ok and runtime_ok) else "degraded",
+    retrieval_ready = bool(db_ok and runtime_ok)
+    inference_ready = bool(ollama_ok)
+    fully_ready = retrieval_ready and inference_ready
+    body = {
+        "status": "ready" if fully_ready else ("degraded_inference_unavailable" if retrieval_ready else "not_ready"),
         "database": db_ok,
         "restricted_runtime_role": runtime_ok,
+        "retrieval_ready": retrieval_ready,
+        "inference_ready": inference_ready,
         "latest_migration": latest_migration,
         "ollama_available": ollama_ok,
         "local_dev_auth_enabled": container.settings.local_dev_auth_enabled,
@@ -61,4 +67,4 @@ def health_ready(container: AppContainer = Depends(get_container)) -> dict[str, 
         "llm_grounding_enabled": container.settings.enable_llm_grounding_check,
         "llm_grading_enabled": container.settings.enable_llm_evidence_grading,
     }
-
+    return JSONResponse(status_code=200 if retrieval_ready else 503, content=body)

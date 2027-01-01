@@ -60,6 +60,11 @@ jobs:
           POSTGRES_DB: rag_db
           POSTGRES_USER: rag_user
           POSTGRES_PASSWORD: ci-placeholder-password
+          APP_DATABASE_URL_DOCKER: postgresql://rag_app_login:ci-placeholder@postgres:5432/rag_db
+          AUTH_DATABASE_URL_DOCKER: postgresql://rag_auth_login:ci-placeholder@postgres:5432/rag_db
+          ADMIN_DATABASE_URL_DOCKER: postgresql://rag_admin_login:ci-placeholder@postgres:5432/rag_db
+          RAG_LOCAL_DEV_AUTH_ENABLED: "1"
+          RAG_JWT_SIGNING_SECRET: ci-placeholder-secret-32-chars-minimum
         run: docker compose --profile app config -q
 
   real-model-regression:

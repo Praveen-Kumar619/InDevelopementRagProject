@@ -206,6 +206,10 @@
 - **Dockerization & Compose:** Added non-root `backend/Dockerfile`, multi-stage Nginx `frontend/Dockerfile` + `nginx.conf`, extended `docker-compose.yml` (`profiles: ["app"]`, preserving `pgdata`, host Ollama via `host.docker.internal:11434`), and `scripts/backup_postgres.ps1`.
 - **CI/CD:** Extended `.github/workflows/ci-eval.yml` with `frontend-checks` and `docker-config-validate` on free GitHub-hosted runners. See `docs/PHASE9_CHECKPOINT.md` and `docs/LOCAL_DEPLOYMENT_GUIDE.md`.
 
+## Completed Phase 9.1 (Final Deployment Verification & Engineering Closure)
+- **Docker & Env Hardening:** Added root `.dockerignore` (2.49 MB backend build context), removed all fallback passwords/JWT secrets in `docker-compose.yml` (`:?`), reconciled host vs Docker vars in `.env.example`, updated CI `docker-config-validate`, and added `backend/app/core/prepare_models.py` for one-time `hf_cache` initialization.
+- **Bootstrap, Backup & Health:** Extended `bootstrap.py` to provision all 3 restricted login roles (`rag_app_login`, `rag_auth_login`, `rag_admin_login`); hardened `scripts/backup_postgres.ps1` with explicit `$LASTEXITCODE` and non-empty file checks; updated `/health/ready` to return HTTP `503` when DB/runtime role is degraded and report `retrieval_ready` vs `inference_ready`. See `docs/PHASE9_1_CHECKPOINT.md` and `docs/LOCAL_DEPLOYMENT_GUIDE.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 

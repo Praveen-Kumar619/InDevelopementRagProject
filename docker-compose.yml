@@ -28,18 +28,18 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      APP_DATABASE_URL: ${APP_DATABASE_URL_DOCKER:-postgresql://rag_app_login:${RAG_APP_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-rag_db}}
-      AUTH_DATABASE_URL: ${AUTH_DATABASE_URL_DOCKER:-postgresql://rag_auth_login:${RAG_AUTH_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-rag_db}}
-      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL_DOCKER:-postgresql://rag_admin_login:${RAG_ADMIN_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-rag_db}}
-      RAG_LOCAL_DEV_AUTH_ENABLED: ${RAG_LOCAL_DEV_AUTH_ENABLED:-1}
-      RAG_JWT_SIGNING_SECRET: ${RAG_JWT_SIGNING_SECRET:-replace-with-32plus-char-local-secret}
+      APP_DATABASE_URL: ${APP_DATABASE_URL_DOCKER:?Set APP_DATABASE_URL_DOCKER in .env}
+      AUTH_DATABASE_URL: ${AUTH_DATABASE_URL_DOCKER:?Set AUTH_DATABASE_URL_DOCKER in .env}
+      ADMIN_DATABASE_URL: ${ADMIN_DATABASE_URL_DOCKER:?Set ADMIN_DATABASE_URL_DOCKER in .env}
+      RAG_LOCAL_DEV_AUTH_ENABLED: ${RAG_LOCAL_DEV_AUTH_ENABLED:?Set RAG_LOCAL_DEV_AUTH_ENABLED=1 in .env for local JWT}
+      RAG_JWT_SIGNING_SECRET: ${RAG_JWT_SIGNING_SECRET:?Set a 32+ char RAG_JWT_SIGNING_SECRET in .env}
       RAG_JWT_ISSUER: ${RAG_JWT_ISSUER:-rag-platform-local}
       RAG_JWT_AUDIENCE: ${RAG_JWT_AUDIENCE:-rag-platform-api}
       RAG_EXECUTION_PROFILE: ${RAG_EXECUTION_PROFILE:-fast_local}
       RAG_OFFLINE_MODELS: ${RAG_OFFLINE_MODELS:-1}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3:latest}
-      RAG_CORS_ORIGINS: http://127.0.0.1:5173,http://localhost:5173
+      RAG_CORS_ORIGINS: ${RAG_CORS_ORIGINS:-http://127.0.0.1:5173,http://localhost:5173}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
