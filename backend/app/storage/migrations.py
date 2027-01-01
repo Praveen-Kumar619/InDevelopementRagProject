@@ -1748,6 +1748,104 @@ def _apply_013_phase_8_ownership_closure(cur: Any) -> None:
     )
 
 
+def _apply_014_phase_8_1_exact_job_ownership(cur: Any) -> None:
+    """Phase 8.1: require exact job-to-document binding before granting initial owner ACL.
+
+    Fixes the remaining loophole where any active `processing` job owned by a user could
+    claim an unrelated ACL-empty document. Now `ingestion_jobs.document_id` and
+    `ingestion_jobs.document_version` MUST already match the target document version.
+    """
+    cur.execute("SELECT current_schema();")
+    schema_name = cur.fetchone()[0]
+
+    cur.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION "{schema_name}".grant_initial_document_owner_acl(
+            p_tenant_id TEXT,
+            p_document_id UUID,
+            p_document_version INTEGER,
+            p_job_id UUID
+        ) RETURNS BOOLEAN AS $$
+        DECLARE
+            v_tenant TEXT := NULLIF(current_setting('app.tenant_id', TRUE), '');
+            v_user   TEXT := NULLIF(current_setting('app.user_id', TRUE), '');
+            v_job_ok BOOLEAN := FALSE;
+            v_existing_acl INTEGER := 0;
+            v_claimed_rows INTEGER := 0;
+        BEGIN
+            IF v_tenant IS NULL OR v_user IS NULL OR p_job_id IS NULL THEN
+                RETURN FALSE;
+            END IF;
+            IF p_tenant_id IS DISTINCT FROM v_tenant THEN
+                RETURN FALSE;
+            END IF;
+            IF NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:ingest')
+               OR NOT "{schema_name}".app_has_permission(p_tenant_id, 'document:read') THEN
+                RETURN FALSE;
+            END IF;
+
+            -- Strict exact binding: job must belong to THIS (tenant, user), be `processing`,
+            -- AND be bound to THIS exact (document_id, document_version)!
+            SELECT EXISTS (
+                SELECT 1 FROM "{schema_name}".ingestion_jobs j
+                WHERE j.job_id = p_job_id
+                  AND j.tenant_id = p_tenant_id
+                  AND j.user_id = v_user
+                  AND j.status = 'processing'
+                  AND j.document_id = p_document_id
+                  AND j.document_version = p_document_version
+            ) INTO v_job_ok;
+            IF NOT v_job_ok THEN
+                RETURN FALSE;
+            END IF;
+
+            -- Lock document row to serialize concurrent ownership claim attempts.
+            PERFORM 1 FROM "{schema_name}".documents d
+            WHERE d.tenant_id = p_tenant_id
+              AND d.document_id = p_document_id
+              AND d.document_version = p_document_version
+            FOR UPDATE;
+            IF NOT FOUND THEN
+                RETURN FALSE;
+            END IF;
+
+            -- Refuse if ANY ACL row already exists for this document version.
+            SELECT COUNT(*) INTO v_existing_acl
+            FROM "{schema_name}".document_acls
+            WHERE tenant_id = p_tenant_id
+              AND document_id = p_document_id
+              AND document_version = p_document_version;
+            IF v_existing_acl > 0 THEN
+                RETURN FALSE;
+            END IF;
+
+            -- Atomically record immutable creator claim (ON CONFLICT => already claimed / revoked!).
+            INSERT INTO "{schema_name}".document_ingestion_claims (
+                tenant_id, document_id, document_version, creator_user_id, ingestion_job_id
+            )
+            VALUES (p_tenant_id, p_document_id, p_document_version, v_user, p_job_id)
+            ON CONFLICT (tenant_id, document_id, document_version) DO NOTHING;
+
+            GET DIAGNOSTICS v_claimed_rows = ROW_COUNT;
+            IF v_claimed_rows = 0 THEN
+                RETURN FALSE;
+            END IF;
+
+            INSERT INTO "{schema_name}".document_acls (
+                tenant_id, document_id, document_version,
+                principal_type, principal_id, permission, effect
+            )
+            VALUES (p_tenant_id, p_document_id, p_document_version, 'user', v_user, 'read', 'allow');
+            RETURN TRUE;
+        END;
+        $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = "{schema_name}", pg_catalog;
+
+        REVOKE ALL ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER, UUID) FROM PUBLIC;
+        GRANT EXECUTE ON FUNCTION "{schema_name}".grant_initial_document_owner_acl(TEXT, UUID, INTEGER, UUID) TO rag_runtime;
+        """
+    )
+
+
 def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
     """Apply pending schema migrations atomically and return newly applied versions."""
     report = inspect_database(conn)
@@ -1779,6 +1877,8 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
             pending.append("012_phase_7_1_application_security_hardening")
         if "013_phase_8_ownership_closure" not in report.applied_migrations:
             pending.append("013_phase_8_ownership_closure")
+        if "014_phase_8_1_exact_job_ownership" not in report.applied_migrations:
+            pending.append("014_phase_8_1_exact_job_ownership")
         return pending
 
     applied_now: list[str] = []
@@ -1802,6 +1902,7 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                 _apply_011_phase_7_conversations_and_jobs(cur)
                 _apply_012_phase_7_1_application_security_hardening(cur)
                 _apply_013_phase_8_ownership_closure(cur)
+                _apply_014_phase_8_1_exact_job_ownership(cur)
                 for version, desc in (
                     ("001_initial_schema", "Create initial Milestone 6.1 schema"),
                     (
@@ -1851,6 +1952,10 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                     (
                         "013_phase_8_ownership_closure",
                         "Phase 8 job-bound document_ingestion_claims preventing ACL-empty ownership takeover",
+                    ),
+                    (
+                        "014_phase_8_1_exact_job_ownership",
+                        "Phase 8.1 exact job.document_id/version binding for initial owner ACL grant",
                     ),
                 ):
                     cur.execute(
@@ -2039,6 +2144,21 @@ def apply_migrations(conn: Any, *, dry_run: bool = False) -> list[str]:
                         ),
                     )
                     applied_now.append("013_phase_8_ownership_closure")
+
+                cur.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = %s;",
+                    ("014_phase_8_1_exact_job_ownership",),
+                )
+                if cur.fetchone() is None:
+                    _apply_014_phase_8_1_exact_job_ownership(cur)
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description) VALUES (%s, %s);",
+                        (
+                            "014_phase_8_1_exact_job_ownership",
+                            "Phase 8.1 exact job.document_id/version binding for initial owner ACL grant",
+                        ),
+                    )
+                    applied_now.append("014_phase_8_1_exact_job_ownership")
     return applied_now
 
 

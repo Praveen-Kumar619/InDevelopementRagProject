@@ -77,33 +77,42 @@ def _run_ingestion_job(
             )
         store = PgVectorStore(conn)
         embedder = container.get_embedder()
-        # Use transaction-local RLS context so restricted runtime login can insert under tenant!
-        with rls_transaction(conn, fresh_ctx):
+        # Single atomic transaction: ingest doc + bind job + grant initial owner ACL + complete job.
+        # Duplicates (`status == 'skipped'`) NEVER trigger initial ownership assignment!
+        with rls_transaction(conn, fresh_ctx) as cur:
             res = store.ingest_file(
                 file_path,
                 embedder,
                 tenant_id=fresh_ctx.tenant_id,
                 retrieval_profile=retrieval_profile,
             )
-        if grant_owner_read and fresh_ctx.has_permission(Permission.DOCUMENT_READ):
-            # Job-bound atomic initial owner ACL (013_phase_8_ownership_closure).
-            # Strictly refuses pre-existing docs, revoked docs, or other users' jobs!
-            with rls_transaction(conn, fresh_ctx) as cur:
+            if res.status == "indexed":
                 cur.execute(
-                    "SELECT grant_initial_document_owner_acl(%s, %s::uuid, %s, %s::uuid);",
-                    (fresh_ctx.tenant_id, res.document_id, res.document_version, job_id),
+                    """
+                    UPDATE ingestion_jobs
+                    SET document_id = %s, document_version = %s, updated_at = NOW()
+                    WHERE job_id = %s;
+                    """,
+                    (res.document_id, res.document_version, job_id),
                 )
-                claimed = bool(cur.fetchone()[0])
-            if not claimed and getattr(res, "status", "") not in ("duplicate", "already_exists"):
-                raise RuntimeError("Initial document ownership claim was denied.")
-        with rls_transaction(conn, fresh_ctx) as cur:
+                if grant_owner_read and fresh_ctx.has_permission(Permission.DOCUMENT_READ):
+                    cur.execute(
+                        "SELECT grant_initial_document_owner_acl(%s, %s::uuid, %s, %s::uuid);",
+                        (fresh_ctx.tenant_id, res.document_id, res.document_version, job_id),
+                    )
+                    if not bool(cur.fetchone()[0]):
+                        raise RuntimeError("Initial document ownership claim was denied.")
             cur.execute(
                 """
                 UPDATE ingestion_jobs
                 SET status = 'completed', document_id = %s, document_version = %s, updated_at = NOW()
                 WHERE job_id = %s;
                 """,
-                (res.document_id, res.document_version, job_id),
+                (
+                    res.document_id if res.status == "indexed" else None,
+                    res.document_version if res.status == "indexed" else None,
+                    job_id,
+                ),
             )
         sec_repo.audit.record(
             event_type="document.ingested",

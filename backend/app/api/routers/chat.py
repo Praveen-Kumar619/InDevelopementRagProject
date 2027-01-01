@@ -55,8 +55,6 @@ def chat_query(
     prior_history: list[dict[str, str]] = []
     inherited_resources: set[tuple[str, int]] = set()
     if conv_id:
-        sec_repo = SecurityRepository(conn)
-        allowed_now = sec_repo.resolve_authorized_document_versions(ctx)
         with rls_transaction(conn, ctx) as cur:
             cur.execute(
                 "SELECT conversation_id::text FROM conversations WHERE conversation_id = %s AND tenant_id = %s AND user_id = %s;",
@@ -64,8 +62,29 @@ def chat_query(
             )
             if cur.fetchone() is None:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
-            # Restore bounded authorized conversation history from PostgreSQL.
-            # Exclude any assistant answer whose influencing document versions were revoked!
+    else:
+        conv_id = str(uuid.uuid4())
+        title = payload.query.strip()[:60] or "New Conversation"
+        with rls_transaction(conn, ctx) as cur:
+            cur.execute(
+                """
+                INSERT INTO conversations (conversation_id, tenant_id, user_id, retrieval_profile, title)
+                VALUES (%s, %s, %s, %s, %s);
+                """,
+                (conv_id, ctx.tenant_id, ctx.user_id, profile, title),
+            )
+
+    if not container.chat_semaphore.acquire(timeout=15.0):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Inference service is busy. Please retry shortly.",
+        )
+    try:
+        # Refresh authorization & load prior history AFTER semaphore wait so revocations
+        # occurring while queued can NEVER leak stale history into model execution!
+        sec_repo = SecurityRepository(conn)
+        allowed_now = sec_repo.resolve_authorized_document_versions(ctx)
+        with rls_transaction(conn, ctx) as cur:
             cur.execute(
                 """
                 SELECT message_id::text, role, content, status
@@ -94,24 +113,7 @@ def chat_query(
                         continue
                     inherited_resources.update(ev_res)
                 prior_history.append({"role": str(role), "content": str(content)[:300]})
-    else:
-        conv_id = str(uuid.uuid4())
-        title = payload.query.strip()[:60] or "New Conversation"
-        with rls_transaction(conn, ctx) as cur:
-            cur.execute(
-                """
-                INSERT INTO conversations (conversation_id, tenant_id, user_id, retrieval_profile, title)
-                VALUES (%s, %s, %s, %s, %s);
-                """,
-                (conv_id, ctx.tenant_id, ctx.user_id, profile, title),
-            )
 
-    if not container.chat_semaphore.acquire(timeout=15.0):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Inference service is busy. Please retry shortly.",
-        )
-    try:
         svc = container.build_secure_agentic_service(conn, profile=profile)
         res = svc.ask(
             payload.query,

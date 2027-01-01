@@ -99,23 +99,30 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
             cur.execute("SELECT grant_initial_document_owner_acl('t-a', %s::uuid, 1);", (r.document_id,))
             assert cur.fetchone()[0] is False
 
-        # 2. Attacker with NO matching processing job CANNOT claim an ACL-empty doc!
-        fake_job = str(uuid.uuid4())
-        with rls_transaction(rt_conn, ctx_attacker) as cur:
-            cur.execute(
-                "SELECT grant_initial_document_owner_acl('t-a', %s::uuid, 1, %s::uuid);",
-                (r.document_id, fake_job),
-            )
-            assert cur.fetchone()[0] is False
-
-        # 3. Valid creator with active processing job succeeds!
-        real_job = str(uuid.uuid4())
+        # 2. Attacker with an UNRELATED active processing job CANNOT claim an ACL-empty doc!
+        unrelated_job = str(uuid.uuid4())
         with admin_conn.transaction():
             with admin_conn.cursor() as cur:
                 cur.execute(
                     "INSERT INTO ingestion_jobs (job_id, tenant_id, user_id, filename, file_format, retrieval_profile, status) "
-                    "VALUES (%s, 't-a', 'u-creator', 'secret.txt', 'txt', 'default', 'processing');",
-                    (real_job,),
+                    "VALUES (%s, 't-a', 'u-attacker', 'other.txt', 'txt', 'default', 'processing');",
+                    (unrelated_job,),
+                )
+        with rls_transaction(rt_conn, ctx_attacker) as cur:
+            cur.execute(
+                "SELECT grant_initial_document_owner_acl('t-a', %s::uuid, 1, %s::uuid);",
+                (r.document_id, unrelated_job),
+            )
+            assert cur.fetchone()[0] is False
+
+        # 3. Valid creator with active processing job BOUND to THIS exact (doc_id, version) succeeds!
+        real_job = str(uuid.uuid4())
+        with admin_conn.transaction():
+            with admin_conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO ingestion_jobs (job_id, tenant_id, user_id, filename, file_format, retrieval_profile, status, document_id, document_version) "
+                    "VALUES (%s, 't-a', 'u-creator', 'secret.txt', 'txt', 'default', 'processing', %s::uuid, 1);",
+                    (real_job, r.document_id),
                 )
         with rls_transaction(rt_conn, ctx_creator) as cur:
             cur.execute(
@@ -132,7 +139,7 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
             )
             assert cur.fetchone()[0] is False
 
-        # 5. Revoke creator's ACL down to 0 rows -> attacker STILL CANNOT re-claim!
+        # 5. Revoke creator's ACL down to 0 rows -> attacker STILL CANNOT re-claim even with bound job!
         sec.revoke_document_acl(
             tenant_id="t-a",
             document_id=r.document_id,
@@ -144,9 +151,9 @@ def test_p8_ownership_closure_blocks_acl_empty_and_revoked_claims(tmp_path: Path
         with admin_conn.transaction():
             with admin_conn.cursor() as cur:
                 cur.execute(
-                    "INSERT INTO ingestion_jobs (job_id, tenant_id, user_id, filename, file_format, retrieval_profile, status) "
-                    "VALUES (%s, 't-a', 'u-attacker', 'secret.txt', 'txt', 'default', 'processing');",
-                    (atk_job,),
+                    "INSERT INTO ingestion_jobs (job_id, tenant_id, user_id, filename, file_format, retrieval_profile, status, document_id, document_version) "
+                    "VALUES (%s, 't-a', 'u-attacker', 'secret.txt', 'txt', 'default', 'processing', %s::uuid, 1);",
+                    (atk_job, r.document_id),
                 )
         with rls_transaction(rt_conn, ctx_attacker) as cur:
             cur.execute(

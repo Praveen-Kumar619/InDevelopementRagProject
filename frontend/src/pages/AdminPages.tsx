@@ -131,6 +131,33 @@ export const EvaluationsPage: React.FC = () => {
           </table>
         </div>
       )}
+
+      {data.phase8_1_benchmark?.available && (
+        <div className="card">
+          <strong style={{ display: "block", marginBottom: 6 }}>
+            Phase 8.1 Corrected Retrieval Ablation ({data.phase8_1_benchmark.num_docs} synthetic docs, component-level)
+          </strong>
+          <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 10 }}>
+            Isolated PostgreSQL schema benchmark ({data.phase8_1_benchmark.num_queries} queries). Not an authenticated API capacity guarantee.
+          </div>
+          <table className="table">
+            <thead><tr><th>Mode</th><th>P@3</th><th>R@5</th><th>MRR@10</th><th>nDCG@5</th><th>Mean Latency</th><th>p95 Latency</th></tr></thead>
+            <tbody>
+              {Object.entries(data.phase8_1_benchmark.retrieval_ablation || {}).map(([mode, s]: [string, any]) => (
+                <tr key={mode}>
+                  <td>{mode}</td>
+                  <td>{typeof s.precision_at_3 === "number" ? s.precision_at_3.toFixed(4) : "—"}</td>
+                  <td>{typeof s.recall_at_5 === "number" ? s.recall_at_5.toFixed(4) : "—"}</td>
+                  <td>{typeof s.mrr_at_10 === "number" ? s.mrr_at_10.toFixed(4) : "—"}</td>
+                  <td>{typeof s.ndcg_at_5 === "number" ? s.ndcg_at_5.toFixed(4) : "—"}</td>
+                  <td>{typeof s.mean_latency_ms === "number" ? `${s.mean_latency_ms.toFixed(2)} ms` : "—"}</td>
+                  <td>{typeof s.p95_latency_ms === "number" ? `${s.p95_latency_ms.toFixed(2)} ms` : "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

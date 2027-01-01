@@ -669,6 +669,7 @@ def test_live_legacy_milestone_6_migration_and_provenance():
             "011_phase_7_conversations_and_jobs",
             "012_phase_7_1_application_security_hardening",
             "013_phase_8_ownership_closure",
+            "014_phase_8_1_exact_job_ownership",
         ]
         applied = apply_migrations(conn, dry_run=False)
         assert applied == [
@@ -684,6 +685,7 @@ def test_live_legacy_milestone_6_migration_and_provenance():
             "011_phase_7_conversations_and_jobs",
             "012_phase_7_1_application_security_hardening",
             "013_phase_8_ownership_closure",
+            "014_phase_8_1_exact_job_ownership",
         ]
         # Second apply is a no-op.
         assert apply_migrations(conn, dry_run=False) == []

@@ -77,6 +77,7 @@ def get_evaluation_summary(
     docs = container.settings.docs_dir
     p5 = _load_json_safe(docs / "phase5_benchmark_results.json")
     p51 = _load_json_safe(docs / "phase5_1_candidate" / "benchmark_results.json")
+    p81 = _load_json_safe(docs / "phase8_1_bench" / "phase8_benchmark_results.json")
     approved_exists = (docs / "phase5_1_approved_baseline.json").is_file()
     return {
         "historical_label": "Synthetic historical benchmark artifacts (not production-scale guarantees).",
@@ -96,6 +97,17 @@ def get_evaluation_summary(
             "tier2_3_e2e_ragas": (p5 or {}).get("tier2_3_e2e_ragas"),
         },
         "phase5_1_smoke": _normalize_ragas(p51),
+        "phase8_1_benchmark": {
+            "available": p81 is not None,
+            "synthetic": True,
+            "scope": "component_level_isolated_schema",
+            "num_docs": (p81 or {}).get("num_docs"),
+            "num_queries": (p81 or {}).get("num_queries"),
+            "timestamp_utc": (p81 or {}).get("timestamp_utc"),
+            "ingestion_checkpoints": (p81 or {}).get("ingestion_checkpoints", []),
+            "retrieval_ablation": (p81 or {}).get("retrieval_ablation", {}),
+            "concurrent_retrieval_load": (p81 or {}).get("concurrent_retrieval_load", []),
+        },
     }
 
 

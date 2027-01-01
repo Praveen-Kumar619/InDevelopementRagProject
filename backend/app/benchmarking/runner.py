@@ -76,6 +76,13 @@ def _run_ingestion_checkpoints(
         elapsed = max(0.001, time.perf_counter() - t_start)
         snap = capture_resource_snapshot()
         db_sizes = get_postgres_sizes(store._conn, schema_name=schema_name)
+        with store._conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM documents;")
+            db_docs = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM document_pages;")
+            db_pages = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL;")
+            db_embeddings = int(cur.fetchone()[0])
         results.append(
             {
                 "docs_attempted": ingested,
@@ -84,8 +91,11 @@ def _run_ingestion_checkpoints(
                 "failed": total_failed,
                 "total_pages": total_pages,
                 "total_chunks": total_chunks,
+                "verified_db_documents": db_docs,
+                "verified_db_pages": db_pages,
+                "verified_db_embeddings": db_embeddings,
                 "cumulative_seconds": round(elapsed, 2),
-                "docs_per_min": round((ingested / elapsed) * 60.0, 2),
+                "docs_per_min": round(((ingested - total_failed - total_dups) / elapsed) * 60.0, 2),
                 "chunks_per_sec": round(total_chunks / elapsed, 2),
                 "resources": snap.to_dict(),
                 "postgres_sizes": db_sizes,

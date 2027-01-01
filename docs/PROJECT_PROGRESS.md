@@ -196,6 +196,11 @@
   - Load test (`hybrid`, 20 req/level, unpooled DB conn): `c=1` `0.46 RPS` (`p50=56.41 ms`, `p95=111.96 ms`), `c=5` `2.16 RPS` (`p50=195.76 ms`), `c=10` `3.82 RPS` (`p50=454.89 ms`).
 - **Verification:** `test_phase8_security_and_bench.py` **3/3 PASSED**. See `docs/PHASE8_CHECKPOINT.md` and `docs/PHASE8_BENCHMARK_REPORT.md`.
 
+## Completed Phase 8.1 (Security Closure, Benchmark Correction & Final Validation)
+- **Migration `014_phase_8_1_exact_job_ownership`:** Enforced exact `ingestion_jobs.document_id/version` binding inside `grant_initial_document_owner_acl()`; wrapped ingest + claim + job completion in a single atomic transaction in `documents.py` (`skipped` duplicates never claim ownership); moved conversation history loading/authz check inside `chat_semaphore` in `chat.py`.
+- **Corrected 50-Doc Benchmark (`docs/phase8_1_bench/phase8_benchmark_results.json`):** PostgreSQL-verified counts (`50` docs, `150` pages, `150` embeddings, `0` failed, `52.75 s` incl. cold load / `~378 docs/min` warm); retrieval ablation `bm25` `MRR@10=0.9242` (`9.72 ms`), `dense` `0.6442` (`64.87 ms`), `hybrid` `0.8470` (`69.72 ms`), `hybrid_rerank` `0.9242` (`532.09 ms`). Original faulty `docs/phase8_bench/` artifact preserved unchanged.
+- **Dashboard & Frontend:** Exposed `phase8_1_benchmark` in `evaluations.py` + `EvaluationsPage`; `typecheck` & `build` **PASS** (`299.74 kB`). See `docs/PHASE8_1_CHECKPOINT.md`.
+
 ## Planned (not yet implemented)
 - Phase 7+: Production FastAPI backend, React frontend, live Entra ID & Azure Key Vault deployment, 5,000+ doc ANN scaling.
 
